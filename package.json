@@ -2,9 +2,9 @@
   "name": "order-api",
   "version": "1.0.0",
   "private": true,
-  "main": "server.js",
+  "main": "server-auth-freeze.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server-auth-freeze.js"
   },
   "engines": {
     "node": ">=18"
