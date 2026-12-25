@@ -1,100 +1,528 @@
+'use strict';
+/* 宝库商城订单 API 全量版 2026-12-26
+   账号/订单/文件/评价：配 SUPABASE_URL+SUPABASE_SERVICE_ROLE_KEY 走 Supabase 持久化
+   （建表 supabase-full.sql），未配退回内存仅本地测试，health.db 如实标明。
+   后台：ADMIN_TOKEN 环境变量，请求头 X-Admin-Token。付款单签名：PAY_SIGN_SECRET。
+   新单/到账通知：NOTIFY_WEBHOOK_URL（POST JSON，不含联系方式全文）。 */
 const http = require('http');
+const crypto = require('crypto');
 const port = process.env.PORT || 3000;
 const ALLOWED = (process.env.ALLOWED_ORIGIN ||
-  'https://zhangyunxiao656-hue.github.io,https://baoku.cc.cd,https://strong-halva-4a24c3.netlify.app')
+  'https://zhangyunxiao656-hue.github.io,https://baoku.cc.cd,https://strong-halva-4a24c3.netlify.app,http://localhost:8000,http://127.0.0.1:8000')
   .split(',').map(s => s.trim()).filter(Boolean);
-let orders = [];
-let nextId = 1;
+const SB_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SB_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+const USE_SB = Boolean(SB_URL && SB_KEY);
+const ADMIN = process.env.ADMIN_TOKEN || '';
+const SIGN_SECRET = process.env.PAY_SIGN_SECRET || '';
+const WEBHOOK = process.env.NOTIFY_WEBHOOK_URL || '';
+const MAX_FILE = 3 * 1024 * 1024;
+
+const mem = { users: new Map(), sessions: new Map(), orders: new Map(), files: new Map(), reviews: [] };
+let seq = 1;
 const hits = new Map();
+const loginFails = new Map(); // email -> [timestamps], 10 fails/10min locks
+const LABELS = { pending_clarify: '待问清要求', quoted: '待付款', deposit_paid: '已付定金', in_progress: '制作中',
+  preview: '待验收', revising: '修改中', accepted: '已验收', balance_paid: '已付尾款', unlocked: '已解锁交付',
+  delivered: '已交付', cancelled: '已取消', refunded: '已退款' };
 
 function cors(req, res) {
-  const origin = req.headers.origin || '';
-  if (ALLOWED.includes(origin)) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
+  const o = req.headers.origin || '';
+  if (ALLOWED.includes(o)) {
+    res.setHeader('Access-Control-Allow-Origin', o);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Admin-Token');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Admin-Token,Authorization');
     res.setHeader('Access-Control-Max-Age', '86400');
   }
 }
 function send(req, res, status, body) {
   cors(req, res);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
   res.end(JSON.stringify(body));
 }
 function clean(v, max) { return String(v == null ? '' : v).trim().slice(0, max); }
-function rateLimited(req) {
-  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
-  const now = Date.now();
-  const arr = (hits.get(ip) || []).filter(t => now - t < 60000);
-  arr.push(now); hits.set(ip, arr);
-  return arr.length > 20;
+function now() { return new Date().toISOString(); }
+function sha(s) { return crypto.createHash('sha256').update(String(s)).digest('hex'); }
+function safeEq(a, b) {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+function rateLimited(req, limit) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(x=>x.trim()).filter(Boolean);
+  const ip = xff.length ? xff[xff.length-1] : (req.socket.remoteAddress || '');
+  const t = Date.now();
+  const arr = (hits.get(ip) || []).filter(x => t - x < 60000);
+  arr.push(t); hits.set(ip, arr);
+  if (hits.size > 5000) hits.clear();
+  return arr.length > (limit || 60);
+}
+function readBody(req, limit, cb) {
+  let d = '', over = false;
+  req.on('data', c => { d += c; if (d.length > limit && !over) { over = true; cb('__too_large__'); req.destroy(); } });
+  req.on('end', () => { if (over) return; try { cb(d ? JSON.parse(d) : {}); } catch (e) { cb(null); } });
+}
+function notify(event, order) {
+  if (!WEBHOOK) return;
+  fetch(WEBHOOK, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ event, order_id: order.order_id, status: order.status,
+      subject: order.subject, amount: order.pay_amount || null, at: now() }) }).catch(() => {});
 }
 
-const server = http.createServer((req, res) => {
+/* ---- Supabase REST ---- */
+async function sb(path, opts) {
+  const r = await fetch(SB_URL + '/rest/v1/' + path, Object.assign({}, opts, {
+    headers: Object.assign({ apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY,
+      'Content-Type': 'application/json' }, (opts && opts.headers) || {}) }));
+  const text = await r.text();
+  let body = null; try { body = text ? JSON.parse(text) : null; } catch (e) {}
+  return { status: r.status, body };
+}
+async function sbUpsert(table, row, conflict) {
+  const r = await sb(table + '?on_conflict=' + conflict, { method: 'POST',
+    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(row) });
+  if (r.status >= 300) throw new Error(table + ' upsert ' + r.status);
+}
+async function sbSelect(table, query) {
+  const r = await sb(table + '?' + query);
+  if (r.status !== 200) throw new Error(table + ' select ' + r.status);
+  return Array.isArray(r.body) ? r.body : [];
+}
+
+/* ---- users / sessions ---- */
+function hashPass(p, salt) { return crypto.scryptSync(p, salt, 64).toString('hex'); }
+async function getUser(email) {
+  if (!USE_SB) return mem.users.get(email) || null;
+  const rows = await sbSelect('shop_users', 'email=eq.' + encodeURIComponent(email) + '&select=email,salt,password_hash,phone');
+  const r = rows[0];
+  return r ? { email: r.email, salt: r.salt, hash: r.password_hash, phone: r.phone || '' } : null;
+}
+async function createUser(email, salt, hash, phone) {
+  if (!USE_SB) { if (mem.users.has(email)) return false; mem.users.set(email, { email, salt, hash, phone }); return true; }
+  const r = await sb('shop_users', { method: 'POST', headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({ email, salt, password_hash: hash, phone: phone || null }) });
+  if (r.status === 409) return false;
+  if (r.status !== 201) throw new Error('create user ' + r.status);
+  return true;
+}
+async function updateUser(email, patch) {
+  if (!USE_SB) { Object.assign(mem.users.get(email) || {}, patch); return; }
+  const body = {};
+  if (patch.salt) body.salt = patch.salt;
+  if (patch.hash) body.password_hash = patch.hash;
+  if (patch.phone !== undefined) body.phone = patch.phone || null;
+  await sb('shop_users?email=eq.' + encodeURIComponent(email), { method: 'PATCH',
+    headers: { Prefer: 'return=minimal' }, body: JSON.stringify(body) });
+}
+async function createSession(token, email) {
+  const exp = Date.now() + 30 * 864e5;
+  if (!USE_SB) { mem.sessions.set(sha(token), { email, exp }); return; }
+  const r = await sb('shop_sessions', { method: 'POST', headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({ token_hash: sha(token), email, expires_at: new Date(exp).toISOString() }) });
+  if (r.status !== 201) throw new Error('create session ' + r.status);
+}
+async function authUser(req) {
+  const t = String(req.headers.authorization || '').replace(/^Bearer\s+/, '');
+  if (!t) return null;
+  if (!USE_SB) { const e = mem.sessions.get(sha(t)); return e && e.exp > Date.now() ? e.email : null; }
+  try {
+    const rows = await sbSelect('shop_sessions', 'token_hash=eq.' + sha(t) + '&select=email,expires_at');
+    const r = rows[0];
+    return r && new Date(r.expires_at).getTime() > Date.now() ? r.email : null;
+  } catch (e) { return null; }
+}
+async function dropSession(req) {
+  const t = String(req.headers.authorization || '').replace(/^Bearer\s+/, '');
+  if (!t) return;
+  if (!USE_SB) { mem.sessions.delete(sha(t)); return; }
+  await sb('shop_sessions?token_hash=eq.' + sha(t), { method: 'DELETE' }).catch(() => {});
+}
+function isAdmin(req) { return Boolean(ADMIN) && safeEq(req.headers['x-admin-token'] || '', ADMIN); }
+
+/* ---- orders / files / reviews (jsonb data 列) ---- */
+async function saveOrder(o) {
+  o.updatedAt = now();
+  if (!USE_SB) { mem.orders.set(o.order_id, o); return; }
+  await sbUpsert('shop_orders', { order_id: o.order_id, user_email: o.user_email, contact: o.contact,
+    status: o.status, client_key: o.client_key || null, data: o, updated_at: o.updatedAt }, 'order_id');
+}
+async function getOrder(id) {
+  if (!USE_SB) return mem.orders.get(id) || null;
+  const rows = await sbSelect('shop_orders', 'order_id=eq.' + encodeURIComponent(id) + '&select=data');
+  return rows[0] ? rows[0].data : null;
+}
+async function listOrders(filter) {
+  if (!USE_SB) return Array.from(mem.orders.values()).filter(filter || (() => true))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  const rows = await sbSelect('shop_orders', 'select=data&order=updated_at.desc&limit=500');
+  return rows.map(r => r.data).filter(filter || (() => true));
+}
+async function saveFile(f) {
+  if (!USE_SB) { mem.files.set(f.file_id, f); return; }
+  await sbUpsert('shop_files', { file_id: f.file_id, order_id: f.order_id, kind: f.kind, data: f }, 'file_id');
+}
+async function listFiles(orderId) {
+  if (!USE_SB) return Array.from(mem.files.values()).filter(f => f.order_id === orderId);
+  const rows = await sbSelect('shop_files', 'order_id=eq.' + encodeURIComponent(orderId) + '&select=data');
+  return rows.map(r => r.data);
+}
+async function getFile(fid) {
+  if (!USE_SB) return mem.files.get(fid) || null;
+  const rows = await sbSelect('shop_files', 'file_id=eq.' + encodeURIComponent(fid) + '&select=data');
+  return rows[0] ? rows[0].data : null;
+}
+async function saveReview(r) {
+  if (!USE_SB) { const i=mem.reviews.findIndex(x=>x.review_id===r.review_id); if(i>=0)mem.reviews[i]=r; else mem.reviews.push(r); return; }
+  await sbUpsert('shop_reviews', { review_id: r.review_id, order_id: r.order_id, approved: r.approved, data: r }, 'review_id');
+}
+async function listReviews(approvedOnly) {
+  if (!USE_SB) return mem.reviews.filter(r => !approvedOnly || r.approved);
+  const rows = await sbSelect('shop_reviews', 'select=data' + (approvedOnly ? '&approved=eq.true' : '') + '&limit=200');
+  return rows.map(r => r.data);
+}
+function publicOrder(o, full) {
+  const out = { order_id: o.order_id, status: o.status, status_label: LABELS[o.status] || o.status,
+    subject: o.subject, service_type: o.service_type, tier: o.tier, delivery_format: o.delivery_format,
+    deadline: o.deadline, createdAt: o.createdAt, updatedAt: o.updatedAt,
+    quote_amount: o.quote_amount || null, pay_amount: o.pay_amount || null, tail: o.tail || null,
+    pay_stage: o.pay_stage || null, pay_expires_at: o.pay_expires_at || null, pay_sig: o.pay_sig || null,
+    events: o.events || [] };
+  if (full) { out.requirements = o.requirements; out.contact = o.contact; out.user_email = o.user_email;
+    out.notes = o.notes; out.school = o.school; out.paid_channel = o.paid_channel || null; }
+  return out;
+}
+function event(o, type, note) { (o.events = o.events || []).push({ type, note: clean(note, 300), at: now() }); }
+function paySig(o) {
+  if (!SIGN_SECRET) return null;
+  return crypto.createHmac('sha256', SIGN_SECRET)
+    .update([o.order_id, o.pay_amount, o.tail, o.pay_expires_at].join('|')).digest('hex').slice(0, 32);
+}
+async function canAccess(req, o, contact) {
+  if (isAdmin(req)) return true;
+  const email = await authUser(req);
+  if (email && o.user_email === email) return true;
+  return Boolean(contact) && safeEq(clean(contact, 200), o.contact);
+}
+
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
-  if (req.method === 'OPTIONS') { cors(req, res); res.writeHead(204); return res.end(); }
-  if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/health')) {
-    return send(req, res, 200, { ok: true, status: 'ok', service: 'order-api', time: new Date().toISOString() });
-  }
-  if (req.method === 'GET' && url.pathname === '/') {
-    return send(req, res, 200, { ok: true, service: 'order-api', endpoints: ['/health', '/api/health', '/api/orders'] });
-  }
-  if (req.method === 'GET' && url.pathname === '/api/orders') {
-    const token = process.env.ADMIN_TOKEN || '';
-    if (!token || req.headers['x-admin-token'] !== token) {
-      return send(req, res, 403, { ok: false, detail: 'forbidden' });
+  const path = url.pathname;
+  try {
+    if (req.method === 'OPTIONS') { cors(req, res); res.writeHead(204); return res.end(); }
+    if (req.method === 'GET' && (path === '/health' || path === '/api/health')) {
+      return send(req, res, 200, { ok: true, status: 'ok', service: 'order-api',
+        db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
+        features: ['auth', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin'], time: now() });
     }
-    return send(req, res, 200, { ok: true, orders });
-  }
-  const mStatus = url.pathname.match(/^\/api\/orders\/([^/]+)$/);
-  if (req.method === 'GET' && mStatus) {
-    const o = orders.find(x => x.order_id === decodeURIComponent(mStatus[1]));
-    if (!o) return send(req, res, 404, { ok: false, detail: '订单不存在' });
-    return send(req, res, 200, { ok: true, order_id: o.order_id, status: o.status, status_label: o.status_label });
-  }
-  const mRedeem = url.pathname.match(/^\/api\/orders\/([^/]+)\/redeem$/);
-  if (req.method === 'POST' && mRedeem) {
-    // 密钥核验尚未接服务端密钥库：不假解锁，引导客服人工核对到账。
-    return send(req, res, 422, { ok: false, detail: '密钥由客服核对到账后解锁，请把密钥和订单号发客服确认。' });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/orders') {
-    if (rateLimited(req)) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
-    let data = '';
-    req.on('data', (chunk) => {
-      data += chunk;
-      if (data.length > 65536) req.destroy();
-    });
-    req.on('end', () => {
-      let input = {};
-      try { input = data ? JSON.parse(data) : {}; } catch (e) { return send(req, res, 400, { ok: false, detail: 'invalid json' }); }
-      const subject = clean(input.subject, 200);
-      const contact = clean(input.contact, 200);
-      const requirements = clean(input.requirements, 5000);
-      if (!subject || contact.length < 5 || requirements.length < 20) {
-        return send(req, res, 422, { ok: false, detail: '科目、联系方式（至少5位）、需求说明（至少20字）必填' });
+    if (req.method === 'GET' && path === '/') {
+      return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
+    }
+    if (req.method === 'GET' && path === '/api/reviews') {
+      const rows = await listReviews(true);
+      return send(req, res, 200, { ok: true, reviews: rows.map(r => ({ rating: r.rating, text: r.text,
+        service_type: r.service_type, at: r.createdAt })) });
+    }
+    if (req.method === 'POST' && path === '/api/pay/verify') {
+      if (rateLimited(req, 30)) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
+      return readBody(req, 65536, async input => {
+        if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
+        const o = await getOrder(clean(input.order, 60));
+        if (!o || !o.pay_amount) return send(req, res, 404, { ok: false, detail: '付款单不存在' });
+        const amountOk = Math.abs(Number(input.amount) - o.pay_amount) < 0.001;
+        const tailOk = Number(input.tail) === o.tail;
+        const sigOk = !SIGN_SECRET || safeEq(clean(input.sig, 64), o.pay_sig || '');
+        const fresh = !o.pay_expires_at || new Date(o.pay_expires_at).getTime() > Date.now();
+        return send(req, res, 200, { ok: amountOk && tailOk && sigOk && fresh });
+      });
+    }
+    /* auth */
+    if (req.method === 'POST' && (path === '/api/auth/register' || path === '/api/auth/login')) {
+      if (rateLimited(req, 20)) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
+      return readBody(req, 65536, async input => {
+        if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
+        const email = clean(input.email, 200).toLowerCase(), pass = String(input.password || '');
+        const phone = clean(input.phone, 30);
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || pass.length < 8)
+          return send(req, res, 422, { ok: false, detail: '邮箱格式不对，或密码少于8位' });
+        if (phone && !/^[+0-9][0-9 -]{5,20}$/.test(phone))
+          return send(req, res, 422, { ok: false, detail: '手机号格式不对' });
+        try {
+          if (path.endsWith('register')) {
+            const salt = crypto.randomBytes(16).toString('hex');
+            if (!await createUser(email, salt, hashPass(pass, salt), phone))
+              return send(req, res, 409, { ok: false, detail: '这个邮箱注册过啦，直接登录吧' });
+          } else {
+            const lf = (loginFails.get(email) || []).filter(x => Date.now() - x < 600000);
+            if (lf.length >= 10) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请10分钟后再试' });
+            const u = await getUser(email);
+            if (!u || !safeEq(hashPass(pass, u.salt), u.hash)) {
+              lf.push(Date.now()); loginFails.set(email, lf);
+              return send(req, res, 401, { ok: false, detail: '邮箱或密码不对哦' }); }
+            loginFails.delete(email);
+          }
+          const token = crypto.randomBytes(32).toString('hex');
+          await createSession(token, email);
+          const u = await getUser(email);
+          return send(req, res, 200, { ok: true, token, user: { email, phone: (u && u.phone) || phone } });
+        } catch (e) { console.error('auth', e.message);
+          return send(req, res, 503, { ok: false, detail: '账号服务暂时不可用，请稍后再试' }); }
+      });
+    }
+    if (req.method === 'POST' && path === '/api/auth/logout') {
+      await dropSession(req); return send(req, res, 200, { ok: true });
+    }
+    if (req.method === 'GET' && path === '/api/auth/me') {
+      const email = await authUser(req);
+      if (!email) return send(req, res, 401, { ok: false, detail: '未登录' });
+      const u = await getUser(email);
+      const orders = await listOrders(o => o.user_email === email);
+      return send(req, res, 200, { ok: true, user: { email, phone: (u && u.phone) || '' },
+        orders: orders.map(o => publicOrder(o, false)) });
+    }
+    if (req.method === 'POST' && path === '/api/auth/change-password') {
+      const email = await authUser(req);
+      if (!email) return send(req, res, 401, { ok: false, detail: '未登录' });
+      return readBody(req, 65536, async input => {
+        const u = await getUser(email);
+        if (!u || !safeEq(hashPass(String(input.old_password || ''), u.salt), u.hash))
+          return send(req, res, 401, { ok: false, detail: '原密码不对' });
+        const np = String(input.new_password || '');
+        if (np.length < 8) return send(req, res, 422, { ok: false, detail: '新密码至少8位' });
+        const salt = crypto.randomBytes(16).toString('hex');
+        await updateUser(email, { salt, hash: hashPass(np, salt) });
+        return send(req, res, 200, { ok: true });
+      });
+    }
+    if (req.method === 'POST' && path === '/api/auth/profile') {
+      const email = await authUser(req);
+      if (!email) return send(req, res, 401, { ok: false, detail: '未登录' });
+      return readBody(req, 65536, async input => {
+        const phone = clean(input.phone, 30);
+        if (phone && !/^[+0-9][0-9 -]{5,20}$/.test(phone))
+          return send(req, res, 422, { ok: false, detail: '手机号格式不对' });
+        await updateUser(email, { phone });
+        return send(req, res, 200, { ok: true, user: { email, phone } });
+      });
+    }
+    /* orders create/list */
+    if (req.method === 'POST' && path === '/api/orders') {
+      if (rateLimited(req, 20)) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
+      const userEmail = await authUser(req);
+      return readBody(req, 65536, async input => {
+        if (!input || input === '__too_large__') return send(req, res, 400, { ok: false, detail: 'invalid json' });
+        const subject = clean(input.subject, 200), contact = clean(input.contact, 200);
+        const requirements = clean(input.requirements, 5000);
+        if (!subject || contact.length < 5 || requirements.length < 20)
+          return send(req, res, 422, { ok: false, detail: '科目、联系方式（至少5位）、需求说明（至少20字）必填' });
+        const clientKey = clean(input.client_key, 80);
+        if (clientKey) {
+          const dup = (await listOrders(o => o.client_key === clientKey))[0];
+          if (dup) return send(req, res, 200, { ok: true, dedup: true, order_id: dup.order_id,
+            status: dup.status, status_label: LABELS[dup.status] });
+        }
+        const o = { order_id: 'BK' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase() + (seq++),
+          subject, type: clean(input.type, 50), service_type: clean(input.service_type, 100),
+          delivery_format: clean(input.delivery_format, 50), tier: clean(input.tier, 100),
+          school: clean(input.school, 200), requirements, contact, user_email: userEmail,
+          deadline: clean(input.deadline, 50) || null, notes: clean(input.notes, 2000),
+          client_key: clientKey || null, status: 'pending_clarify', createdAt: now(), events: [] };
+        event(o, 'created', '已提交，待问清要求');
+        await saveOrder(o); notify('order_created', o);
+        return send(req, res, 201, { ok: true, order_id: o.order_id, status: o.status,
+          status_label: LABELS[o.status] });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/orders') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const orders = await listOrders();
+      return send(req, res, 200, { ok: true, orders: orders.map(o => publicOrder(o, true)) });
+    }
+    if (req.method === 'GET' && path === '/api/admin/export.csv') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const orders = await listOrders();
+      const esc = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+      const csv = 'order_id,status,subject,service_type,contact,user_email,quote_amount,pay_amount,createdAt\n' +
+        orders.map(o => [o.order_id, o.status, o.subject, o.service_type, o.contact, o.user_email,
+          o.quote_amount, o.pay_amount, o.createdAt].map(esc).join(',')).join('\n');
+      cors(req, res);
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(csv);
+    }
+    if (req.method === 'GET' && path === '/api/admin/reviews') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      return send(req, res, 200, { ok: true, reviews: await listReviews(false) });
+    }
+    const mReviewApprove = path.match(/^\/api\/admin\/reviews\/([^/]+)\/approve$/);
+    if (req.method === 'POST' && mReviewApprove) {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await listReviews(false);
+      const r = rows.find(x => x.review_id === decodeURIComponent(mReviewApprove[1]));
+      if (!r) return send(req, res, 404, { ok: false, detail: '评价不存在' });
+      r.approved = true; await saveReview(r);
+      return send(req, res, 200, { ok: true });
+    }
+    const mFileEarly = path.match(/^\/api\/orders\/([^/]+)\/files\/([^/]+)$/);
+    if (req.method === 'GET' && mFileEarly) {
+      const oid = decodeURIComponent(mFileEarly[1]);
+      const o = await getOrder(oid);
+      if (!o) return send(req, res, 404, { ok: false, detail: '订单不存在' });
+      const f = await getFile(decodeURIComponent(mFileEarly[2]));
+      if (!f || f.order_id !== oid) return send(req, res, 404, { ok: false, detail: '文件不存在' });
+      const admin = isAdmin(req);
+      if (!admin && !await canAccess(req, o, url.searchParams.get('contact')))
+        return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
+      if (f.kind === 'delivery' && !admin && o.status !== 'unlocked' && o.status !== 'delivered')
+        return send(req, res, 403, { ok: false, detail: '付清尾款并用密钥解锁后才能下载交付文件' });
+      return send(req, res, 200, { ok: true, name: f.name, mime: f.mime, data_base64: f.data_base64 });
+    }
+    /* order detail + actions */
+    const m = path.match(/^\/api\/orders\/([^/]+)(?:\/([a-z-]+))?$/);
+    if (m) {
+      const id = decodeURIComponent(m[1]), action = m[2] || '';
+      const o = await getOrder(id);
+      if (!o) return send(req, res, 404, { ok: false, detail: '订单不存在' });
+      if (req.method === 'GET' && !action) {
+        if (!await canAccess(req, o, url.searchParams.get('contact')))
+          return send(req, res, 200, { ok: true, order_id: o.order_id, status: o.status,
+            status_label: LABELS[o.status] || o.status });
+        const files = await listFiles(id);
+        return send(req, res, 200, { ok: true, order: publicOrder(o, isAdmin(req)),
+          files: files.map(f => ({ file_id: f.file_id, name: f.name, kind: f.kind, size: f.size, at: f.createdAt })) });
       }
-      const order = {
-        order_id: 'BK' + Date.now().toString(36).toUpperCase() + (nextId++),
-        subject,
-        type: clean(input.type, 50),
-        service_type: clean(input.service_type, 100),
-        delivery_format: clean(input.delivery_format, 50),
-        tier: clean(input.tier, 100),
-        school: clean(input.school, 200),
-        requirements,
-        contact,
-        deadline: clean(input.deadline, 50) || null,
-        notes: clean(input.notes, 2000),
-        status: 'pending_clarify',
-        status_label: '待问清要求',
-        createdAt: new Date().toISOString()
-      };
-      orders.push(order);
-      return send(req, res, 201, { ok: true, order_id: order.order_id, status: order.status, status_label: order.status_label });
-    });
-    return;
+      if (req.method === 'POST' && action === 'quote') {
+        if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+        return readBody(req, 65536, async input => {
+          const amount = Math.round(Number(input.amount) * 100) / 100;
+          if (!(amount > 0 && amount <= 100000)) return send(req, res, 422, { ok: false, detail: '金额不对' });
+          const used = new Set((await listOrders(x => x.status === 'quoted' && x.order_id !== id))
+            .map(x => x.tail));
+          let tail = 1; while (used.has(tail) && tail < 99) tail++;
+          o.quote_amount = amount; o.tail = tail;
+          o.pay_amount = Math.round((amount + tail / 100) * 100) / 100;
+          o.pay_stage = clean(input.stage, 20) || 'deposit';
+          o.pay_expires_at = new Date(Date.now() + 30 * 60000).toISOString();
+          o.status = 'quoted'; o.pay_sig = paySig(o);
+          event(o, 'quoted', '报价 ' + amount + '，应付 ' + o.pay_amount);
+          await saveOrder(o);
+          return send(req, res, 200, { ok: true, order: publicOrder(o, false),
+            pay_url_params: '?order=' + o.order_id + '&amount=' + o.pay_amount + '&tail=' + tail +
+              (o.pay_sig ? '&sig=' + o.pay_sig : '') + '&exp=' + Date.parse(o.pay_expires_at) + '#paykey' });
+        });
+      }
+      if (req.method === 'POST' && action === 'paid') {
+        if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+        return readBody(req, 65536, async input => {
+          const amount = Number(input.amount);
+          if (!o.pay_amount || Math.abs(amount - o.pay_amount) >= 0.001)
+            return send(req, res, 422, { ok: false, detail: '到账金额与应付分毫不差才发密钥，应付 ' + o.pay_amount });
+          if (o.key_hash) return send(req, res, 409, { ok: false, detail: '密钥已发过，不重复发' });
+          const raw = crypto.randomBytes(8).toString('hex').toUpperCase();
+          const key = 'KEY-' + raw.slice(0, 4) + '-' + raw.slice(4, 8) + '-' + raw.slice(8, 12) + '-' + raw.slice(12, 16);
+          o.key_hash = sha(key); o.key_used = false;
+          o.paid_channel = clean(input.channel, 20) || 'wechat';
+          o.paid_amount = amount; o.paid_at = now();
+          o.status = o.pay_stage === 'balance' ? 'balance_paid' : 'deposit_paid';
+          event(o, 'paid', o.paid_channel + ' 到账 ' + amount);
+          await saveOrder(o); notify('order_paid', o);
+          return send(req, res, 200, { ok: true, key, order: publicOrder(o, false) });
+        });
+      }
+      if (req.method === 'POST' && action === 'redeem') {
+        if (rateLimited(req, 30)) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
+        return readBody(req, 65536, async input => {
+          const key = clean(input.key, 40).toUpperCase();
+          if (!/^KEY-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/.test(key))
+            return send(req, res, 422, { ok: false, detail: '密钥格式不对' });
+          if (!o.key_hash) return send(req, res, 422, { ok: false, detail: '这单还没发密钥，到账核对后才发' });
+          if (o.key_used) return send(req, res, 422, { ok: false, detail: '密钥已用过' });
+          if (!safeEq(sha(key), o.key_hash)) return send(req, res, 422, { ok: false, detail: '密钥不对' });
+          o.key_used = true; o.status = 'unlocked';
+          event(o, 'unlocked', '密钥解锁交付');
+          await saveOrder(o);
+          return send(req, res, 200, { ok: true, order: publicOrder(o, false) });
+        });
+      }
+      if (req.method === 'POST' && action === 'status') {
+        if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+        return readBody(req, 65536, async input => {
+          const st = clean(input.status, 30);
+          if (!LABELS[st]) return send(req, res, 422, { ok: false, detail: '状态不对' });
+          o.status = st; event(o, st, clean(input.note, 300));
+          await saveOrder(o);
+          return send(req, res, 200, { ok: true, order: publicOrder(o, false) });
+        });
+      }
+      if (req.method === 'POST' && (action === 'accept' || action === 'revise')) {
+        return readBody(req, 65536, async input => {
+          if (!await canAccess(req, o, input.contact))
+            return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
+          o.status = action === 'accept' ? 'accepted' : 'revising';
+          event(o, o.status, clean(input.note, 1000));
+          await saveOrder(o); notify('order_' + o.status, o);
+          return send(req, res, 200, { ok: true, order: publicOrder(o, false) });
+        });
+      }
+      if (req.method === 'POST' && action === 'files') {
+        return readBody(req, MAX_FILE * 1.4 + 65536, async input => {
+          if (!input || input === '__too_large__')
+            return send(req, res, 413, { ok: false, detail: '文件太大，单个不超过3MB，大文件拆分或压缩' });
+          const admin = isAdmin(req);
+          if (!admin && !await canAccess(req, o, input.contact))
+            return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
+          const kind = clean(input.kind, 20);
+          if (!['material', 'preview', 'delivery'].includes(kind))
+            return send(req, res, 422, { ok: false, detail: '文件类型不对' });
+          if (!admin && kind !== 'material')
+            return send(req, res, 403, { ok: false, detail: '客户只能传资料原件' });
+          const b64 = String(input.data_base64 || '');
+          const size = Math.floor(b64.length * 3 / 4);
+          if (!b64 || size > MAX_FILE) return send(req, res, 422, { ok: false, detail: '文件为空或超过3MB' });
+          const name = clean(input.name, 160).replace(/[\\/]/g, '_') || 'file';
+          if (/\.(exe|bat|cmd|sh|js|html|htm|svg)$/i.test(name))
+            return send(req, res, 422, { ok: false, detail: '这类文件不收，请压缩后传' });
+          const f = { file_id: 'F' + Date.now().toString(36).toUpperCase() + (seq++), order_id: id,
+            kind, name, mime: clean(input.mime, 80) || 'application/octet-stream', size,
+            data_base64: b64, createdAt: now() };
+          await saveFile(f);
+          event(o, 'file', kind + ' ' + name); await saveOrder(o);
+          return send(req, res, 201, { ok: true, file_id: f.file_id, name, kind, size });
+        });
+      }
+      const mFile = path.match(/^\/api\/orders\/([^/]+)\/files\/([^/]+)$/);
+      if (req.method === 'GET' && mFile) {
+        const f = await getFile(decodeURIComponent(mFile[2]));
+        if (!f || f.order_id !== id) return send(req, res, 404, { ok: false, detail: '文件不存在' });
+        const admin = isAdmin(req);
+        if (!admin && !await canAccess(req, o, url.searchParams.get('contact')))
+          return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
+        if (f.kind === 'delivery' && !admin && o.status !== 'unlocked' && o.status !== 'delivered')
+          return send(req, res, 403, { ok: false, detail: '付清尾款并用密钥解锁后才能下载交付文件' });
+        return send(req, res, 200, { ok: true, name: f.name, mime: f.mime, data_base64: f.data_base64 });
+      }
+      if (req.method === 'POST' && action === 'review') {
+        return readBody(req, 65536, async input => {
+          if (!await canAccess(req, o, input.contact))
+            return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
+          if (!['unlocked', 'delivered'].includes(o.status))
+            return send(req, res, 422, { ok: false, detail: '交付解锁后才能评价' });
+          const rating = Math.max(1, Math.min(5, Number(input.rating) || 0));
+          const text = clean(input.text, 500);
+          if (!rating || text.length < 4) return send(req, res, 422, { ok: false, detail: '评分和评价必填' });
+          const rows = await listReviews(false);
+          if (rows.some(r => r.order_id === id)) return send(req, res, 409, { ok: false, detail: '这单评价过啦' });
+          const r = { review_id: 'R' + Date.now().toString(36).toUpperCase() + (seq++), order_id: id,
+            rating, text, service_type: o.service_type, approved: false, createdAt: now() };
+          await saveReview(r);
+          return send(req, res, 201, { ok: true, detail: '评价已提交，审核后展示' });
+        });
+      }
+    }
+    return send(req, res, 404, { ok: false, detail: 'not found' });
+  } catch (e) {
+    console.error('api error', e.message);
+    return send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' });
   }
-  return send(req, res, 404, { ok: false, detail: 'not found' });
 });
-server.listen(port, '0.0.0.0', () => console.log('order-api listening on ' + port));
+server.listen(port, '0.0.0.0', () =>
+  console.log('order-api listening on ' + port + ' db=' + (USE_SB ? 'supabase' : 'memory')));
