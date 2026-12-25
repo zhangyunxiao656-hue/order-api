@@ -16,6 +16,11 @@ const USE_SB = Boolean(SB_URL && SB_KEY);
 const ADMIN = process.env.ADMIN_TOKEN || '';
 const SIGN_SECRET = process.env.PAY_SIGN_SECRET || '';
 const WEBHOOK = process.env.NOTIFY_WEBHOOK_URL || '';
+const MJ_KEY = process.env.MAILJET_API_KEY || '';
+const MJ_SECRET = process.env.MAILJET_SECRET_KEY || '';
+const MAIL_FROM = process.env.MAIL_FROM || 'baoku@baoku.cc.cd';
+const MAIL_FROM_NAME = process.env.MAIL_FROM_NAME || '宝库接单';
+const REQUIRE_EMAIL_CODE = process.env.REQUIRE_EMAIL_CODE === '1';
 const MAX_FILE = 3 * 1024 * 1024;
 
 const mem = { users: new Map(), sessions: new Map(), orders: new Map(), files: new Map(), reviews: [] };
@@ -139,6 +144,36 @@ async function dropSession(req) {
   await sb('shop_sessions?token_hash=eq.' + sha(t), { method: 'DELETE' }).catch(() => {});
 }
 function isAdmin(req) { return Boolean(ADMIN) && safeEq(req.headers['x-admin-token'] || '', ADMIN); }
+async function dropAllSessions(email) {
+  if (!USE_SB) { for (const [k, v] of mem.sessions) if (v.email === email) mem.sessions.delete(k); return; }
+  await sb('shop_sessions?email=eq.' + encodeURIComponent(email), { method: 'DELETE' }).catch(() => {});
+}
+
+/* ---- email verification codes (Mailjet; 审核通过+配 MAILJET_API_KEY/SECRET 后真发) ----
+   限频：同邮箱同用途 60 秒冷却、每天最多 5 封；码 6 位、5 分钟过期、错 5 次作废、只存哈希。
+   码存内存：单实例够用，重启后未用码失效需重发（不存明文、不进日志）。 */
+const mailCodes = new Map(); // email|purpose -> {hash,salt,exp,attempts,lastSent,day,count}
+function mailConfigured() { return Boolean(MJ_KEY && MJ_SECRET); }
+async function sendMailjet(to, subject, text) {
+  const r = await fetch('https://api.mailjet.com/v3.1/send', { method: 'POST',
+    headers: { 'Content-Type': 'application/json',
+      Authorization: 'Basic ' + Buffer.from(MJ_KEY + ':' + MJ_SECRET).toString('base64') },
+    body: JSON.stringify({ Messages: [{ From: { Email: MAIL_FROM, Name: MAIL_FROM_NAME },
+      To: [{ Email: to }], Subject: subject, TextPart: text }] }) });
+  const body = await r.text();
+  if (!r.ok) throw new Error('mailjet ' + r.status + ' ' + body.slice(0, 200));
+  return true;
+}
+function codeKey(email, purpose) { return email + '|' + purpose; }
+function verifyCode(email, purpose, code) {
+  const rec = mailCodes.get(codeKey(email, purpose));
+  if (!rec || rec.exp < Date.now()) return false;
+  if (rec.attempts >= 5) { mailCodes.delete(codeKey(email, purpose)); return false; }
+  rec.attempts++;
+  const ok = safeEq(sha(rec.salt + ':' + String(code || '').trim()), rec.hash);
+  if (ok) mailCodes.delete(codeKey(email, purpose));
+  return ok;
+}
 
 /* ---- orders / files / reviews (jsonb data 列) ---- */
 async function saveOrder(o) {
@@ -213,7 +248,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (path === '/health' || path === '/api/health')) {
       return send(req, res, 200, { ok: true, status: 'ok', service: 'order-api',
         db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
-        features: ['auth', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin'], time: now() });
+        mail: mailConfigured(),
+        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -236,6 +272,68 @@ const server = http.createServer(async (req, res) => {
         return send(req, res, 200, { ok: amountOk && tailOk && sigOk && fresh });
       });
     }
+    /* auth: email code / forgot password */
+    if (req.method === 'POST' && path === '/api/auth/send-code') {
+      if (rateLimited(req, 10)) return send(req, res, 429, { ok: false, detail: '发送太频繁，请稍后再试' });
+      return readBody(req, 65536, async input => {
+        if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
+        const email = clean(input.email, 200).toLowerCase();
+        const purpose = input.purpose === 'reset' ? 'reset' : 'register';
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+          return send(req, res, 422, { ok: false, detail: '邮箱格式不对' });
+        if (!mailConfigured())
+          return send(req, res, 503, { ok: false, mail_configured: false,
+            detail: '邮箱验证码服务开通中（发信审核中），请先用邮箱加密码登录' });
+        const key = codeKey(email, purpose), prev = mailCodes.get(key), t = Date.now();
+        const day = new Date().toISOString().slice(0, 10);
+        if (prev && t - prev.lastSent < 60000)
+          return send(req, res, 429, { ok: false, detail: '验证码刚发过，请60秒后再试' });
+        const count = prev && prev.day === day ? prev.count : 0;
+        if (count >= 5)
+          return send(req, res, 429, { ok: false, detail: '今天发送次数已达上限，明天再试' });
+        try {
+          // 防枚举：reset 只给已注册邮箱真发，register 只给未注册真发，对外口径一致
+          const exists = Boolean(await getUser(email));
+          const shouldSend = purpose === 'reset' ? exists : !exists;
+          if (shouldSend) {
+            const code = String(crypto.randomInt(100000, 1000000));
+            const salt = crypto.randomBytes(8).toString('hex');
+            await sendMailjet(email, '宝库接单验证码：' + code,
+              '你的验证码是 ' + code + '，5分钟内有效。不是你本人操作请忽略，不要把验证码告诉任何人。');
+            mailCodes.set(key, { hash: sha(salt + ':' + code), salt, exp: t + 300000,
+              attempts: 0, lastSent: t, day, count: count + 1 });
+          } else {
+            mailCodes.set(key, { hash: '', salt: '', exp: 0, attempts: 99, lastSent: t, day, count: count + 1 });
+          }
+          return send(req, res, 200, { ok: true, mail_configured: true,
+            detail: '如邮箱可用，验证码已发送，5分钟内有效' });
+        } catch (e) { console.error('send-code', e.message);
+          return send(req, res, 502, { ok: false, mail_configured: true,
+            detail: '验证码发送失败（发信服务审核或配置未就绪），请稍后再试' }); }
+      });
+    }
+    if (req.method === 'POST' && (path === '/api/auth/forgot' || path === '/api/auth/reset-password')) {
+      if (rateLimited(req, 10)) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
+      return readBody(req, 65536, async input => {
+        if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
+        const email = clean(input.email, 200).toLowerCase();
+        const np = String(input.new_password || input.password || '');
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+          return send(req, res, 422, { ok: false, detail: '邮箱格式不对' });
+        if (np.length < 8) return send(req, res, 422, { ok: false, detail: '新密码至少8位' });
+        if (!verifyCode(email, 'reset', input.code))
+          return send(req, res, 401, { ok: false, detail: '验证码不对或已过期，请重新发送' });
+        try {
+          const u = await getUser(email);
+          if (!u) return send(req, res, 401, { ok: false, detail: '验证码不对或已过期，请重新发送' });
+          const salt = crypto.randomBytes(16).toString('hex');
+          await updateUser(email, { salt, hash: hashPass(np, salt) });
+          await dropAllSessions(email);
+          return send(req, res, 200, { ok: true, detail: '密码已重置，请用新密码登录' });
+        } catch (e) { console.error('forgot', e.message);
+          return send(req, res, 503, { ok: false, detail: '账号服务暂时不可用，请稍后再试' }); }
+      });
+    }
     /* auth */
     if (req.method === 'POST' && (path === '/api/auth/register' || path === '/api/auth/login')) {
       if (rateLimited(req, 20)) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
@@ -249,6 +347,8 @@ const server = http.createServer(async (req, res) => {
           return send(req, res, 422, { ok: false, detail: '手机号格式不对' });
         try {
           if (path.endsWith('register')) {
+            if ((REQUIRE_EMAIL_CODE || input.code) && !verifyCode(email, 'register', input.code))
+              return send(req, res, 401, { ok: false, detail: '邮箱验证码不对或已过期，请重新发送' });
             const salt = crypto.randomBytes(16).toString('hex');
             if (!await createUser(email, salt, hashPass(pass, salt), phone))
               return send(req, res, 409, { ok: false, detail: '这个邮箱注册过啦，直接登录吧' });
