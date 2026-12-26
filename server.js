@@ -87,7 +87,12 @@ const loginFails = new Map();
 const trafficAgg = new Map(); // date -> {page:count, from:count} aggregate only // email -> [timestamps], 10 fails/10min locks
 const LABELS = { pending_clarify: '待问清要求', quoted: '待付款', deposit_paid: '已付定金', in_progress: '制作中',
   preview: '待验收', revising: '修改中', accepted: '已验收', balance_paid: '已付尾款', unlocked: '已解锁交付',
-  delivered: '已交付', cancelled: '已取消', refunded: '已退款' };
+  delivered: '已交付', cancelled: '已取消', refunded: '已退款', pay_expired: '付款超时已关闭',
+  amount_mismatch: '金额不符待核对', disputed: '争议待处理' };
+const PAY_LABELS = { unpaid: '待付款', paid_unmatched: '已付待认单', matched: '已认单',
+  amount_mismatch: '金额不符', late_paid: '迟付待人工对账', expired_closed: '超时关闭',
+  disputed: '争议', refunded: '已退款' };
+const SLOT_COOLDOWN_MS = 600000;
 
 function cors(req, res) {
   const o = req.headers.origin || '';
@@ -166,10 +171,9 @@ let payChain = Promise.resolve();
 function withPayLock(fn) { const run = () => fn(); const p = payChain.then(run, run);
   payChain = p.then(() => {}, () => {}); return p; }
 function notify(event, order) {
-  if (!WEBHOOK) return;
-  fetch(WEBHOOK, { method: 'POST', signal: AbortSignal.timeout(5000), headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ event, order_id: order.order_id, status: order.status,
-      subject: order.subject, amount: order.pay_amount || null, at: now() }) }).catch(() => {});
+  const item={event_id:'EV-'+sha(event+'|'+order.order_id+'|'+(order.version||1)).slice(0,16),delivery_id:'DL-'+crypto.randomBytes(6).toString('hex'),status:WEBHOOK?'pending':'no_webhook',attempts:0,payload:{event,order_id:order.order_id,status:order.status,pay_status:order.pay_status||null,subject:order.subject,amount:order.pay_amount||null,at:now()}};
+  webhookQueue.unshift(item); if(webhookQueue.length>200)webhookQueue.length=200;
+  if(WEBHOOK) deliverWebhook(item);
 }
 
 /* ---- Supabase REST ---- */
@@ -589,6 +593,8 @@ function publicOrder(o, full) {
     deadline: o.deadline, createdAt: o.createdAt, updatedAt: o.updatedAt,
     quote_amount: o.quote_amount || null, pay_amount: o.pay_amount || null, tail: o.tail || null,
     pay_stage: o.pay_stage || null, pay_expires_at: o.pay_expires_at || null, pay_sig: o.pay_sig || null,
+    pay_status: o.pay_status || (o.status==='quoted'?'unpaid':null), pay_status_label: PAY_LABELS[o.pay_status] || null,
+    original_amount: o.original_amount || o.quote_amount || null, paid_amount: o.paid_amount || null, version: o.version || 1,
     events: o.events || [] };
   if (full) { out.requirements = o.requirements; out.contact = o.contact; out.user_email = o.user_email;
     out.notes = o.notes; out.school = o.school; out.paid_channel = o.paid_channel || null; }
@@ -607,9 +613,11 @@ function decryptKey(v){try{const a=String(v||'').split('.');if(a.length!==3)retu
   const d=crypto.createDecipheriv('aes-256-gcm',keyCipherKey(),Buffer.from(a[0],'base64'));
   d.setAuthTag(Buffer.from(a[1],'base64'));return Buffer.concat([d.update(Buffer.from(a[2],'base64')),d.final()]).toString('utf8');}catch(e){return null;}}
 async function issueKey(o,amount,channel,notifyId){
+  if(o.key_hash && o.key_stage===(o.pay_stage||'deposit')) return decryptKey(o.key_enc);
   const raw=crypto.randomBytes(8).toString('hex').toUpperCase();
   const key='KEY-'+raw.slice(0,4)+'-'+raw.slice(4,8)+'-'+raw.slice(8,12)+'-'+raw.slice(12,16);
-  o.key_hash=sha(key);o.key_enc=encryptKey(key);o.key_used=false;
+  o.key_hash=sha(key);o.key_enc=encryptKey(key);o.key_used=false;o.key_stage=o.pay_stage||'deposit';
+  o.pay_status='matched';o.slot_cooldown_until=new Date(Date.now()+SLOT_COOLDOWN_MS).toISOString();o.version=(o.version||1)+1;
   o.paid_channel=channel;o.paid_amount=amount;o.paid_at=now();
   if(notifyId)o.notify_id=notifyId;
   o.status=o.pay_stage==='balance'?'balance_paid':'deposit_paid';
@@ -622,6 +630,11 @@ async function issueKey(o,amount,channel,notifyId){
       if(pts>0){earnEntry(amb,'ambassador_order',pts,'被邀同学下单到账'+amount+'元,大使8%折积分(交付确认后可用)','pending',o.order_id);
         await saveReview(amb);} } } }catch(e){}
   return key;}
+const webhookQueue=[];
+async function reconQueue(kind,detail){ const r={review_id:'RECON-'+Date.now().toString(36).toUpperCase()+crypto.randomBytes(3).toString('hex').toUpperCase(),type:'pay_recon',kind,status:'pending',detail,createdAt:now(),approved:false,order_id:detail&&detail.order_id||null}; try{await saveReview(r);}catch(e){} return r; }
+async function closeExpiredOrders(all){ const t=Date.now(); let n=0; for(const o of all){ if(o.status==='quoted'&&o.pay_expires_at&&Date.parse(o.pay_expires_at)<=t){ o.status='pay_expired'; o.pay_status='expired_closed'; o.slot_cooldown_until=new Date(t+SLOT_COOLDOWN_MS).toISOString(); o.version=(o.version||1)+1; event(o,'pay_expired','付款超时自动关单,尾数进入10分钟冷却,迟付进人工对账'); await saveOrder(o); n++; } } return n; }
+function slotReserved(x,t){ if(!x.pay_amount) return false; if(x.status==='quoted'&&(!x.pay_expires_at||Date.parse(x.pay_expires_at)>t)) return true; return Boolean(x.slot_cooldown_until&&Date.parse(x.slot_cooldown_until)>t); }
+async function deliverWebhook(item){ if(!WEBHOOK) return; item.attempts=(item.attempts||0)+1; try{ const r=await fetch(WEBHOOK,{method:'POST',signal:AbortSignal.timeout(5000),headers:{'Content-Type':'application/json','X-Event-Id':item.event_id,'X-Delivery-Id':item.delivery_id,'X-Attempt':String(item.attempts)},body:JSON.stringify(item.payload)}); if(r.status>=200&&r.status<300){item.status='delivered';return;} if(r.status===410||(r.status>=400&&r.status<500&&![408,409,425,429].includes(r.status))){item.status='failed';item.last_error='http '+r.status;return;} throw new Error('http '+r.status); }catch(e){ item.last_error=e.message; item.status=item.attempts>=5?'failed':'pending'; if(item.status==='pending') setTimeout(()=>deliverWebhook(item),Math.min(60000,1000*Math.pow(2,item.attempts))).unref(); } }
 function parseAmount(input){
   if(!input||typeof input!=='object')return null;
   if(input.amount!=null&&input.amount!==''){const a=Number(input.amount);
@@ -1604,7 +1617,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -1617,6 +1630,17 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && path === '/api/admin/audit-log') {
       if (!isAdmin(req)) return denyAdmin(req, res);
       return send(req, res, 200, { ok: true, events: adminAudit.slice(0, 100) });
+    }
+    if (req.method === 'GET' && path === '/api/admin/recon') {
+      if (!isAdmin(req)) return denyAdmin(req, res);
+      const rows=(await listReviews(false)).filter(r=>r.type==='pay_recon');
+      const kinds={}; rows.forEach(r=>kinds[r.kind]=(kinds[r.kind]||0)+1);
+      return send(req,res,200,{ok:true,count:rows.length,kinds,queue:rows.slice(0,100),webhook_queue:webhookQueue.slice(0,50)});
+    }
+    if (req.method === 'POST' && path === '/api/admin/recon/retry') {
+      if (!isAdmin(req)) return denyAdmin(req, res);
+      let n=0; for(const item of webhookQueue){ if(item.status==='pending'||item.status==='failed'){item.attempts=0;item.delivery_id='DL-'+crypto.randomBytes(6).toString('hex');deliverWebhook(item);n++;} }
+      return send(req,res,200,{ok:true,retried:n});
     }
     if (req.method === 'GET' && (path === '/api/admin/pay-events' || path === '/api/pay/events')) {
       const okAuth = isAdmin(req) || (NOTIFY_SECRET && safeEq(req.headers['x-notify-secret'] || '', NOTIFY_SECRET));
@@ -1643,7 +1667,7 @@ const server = http.createServer(async (req, res) => {
         if (!(amount > 0)) { recordPayEvent(Object.assign({}, baseEv, {result:'amount_not_found',status:422,matched:false,amount:null})); return send(req, res, 422, { ok: false, matched: false, detail: 'amount not found' }); }
         const notifyId = clean(input.notification_id || input.dedupe_key, 200) ||
           sha(channel + '|' + amount + '|' + clean(input.title,200) + '|' + clean(input.text,500) + '|' + clean(input.posted_at,50));
-        const all = await listOrders();
+        const all = await listOrders(); await closeExpiredOrders(all);
         const dup = all.find(o => o.notify_id === notifyId && o.key_hash);
         if (dup) { recordPayEvent(Object.assign({}, baseEv, {result:'dedup',status:200,matched:true,amount,order_id:dup.order_id}));
           return send(req, res, 200, { ok: true, matched: true, dedup: true,
@@ -1652,10 +1676,14 @@ const server = http.createServer(async (req, res) => {
         const cands = all.filter(o => o.status === 'quoted' && o.pay_amount &&
           Math.abs(o.pay_amount - amount) < 0.001 &&
           (!o.pay_expires_at || new Date(o.pay_expires_at).getTime() > t));
-        if (!cands.length) { recordPayEvent(Object.assign({}, baseEv, {result:'unmatched',status:202,matched:false,amount}));
-          return send(req, res, 202, { ok: true, matched: false, amount,
-          detail: 'no quoted order with exact amount' }); }
-        if (cands.length > 1) { recordPayEvent(Object.assign({}, baseEv, {result:'ambiguous',status:409,matched:false,amount,candidates:cands.map(o=>o.order_id)}));
+        if (!cands.length) { const late=all.find(o=>o.status==='pay_expired'&&o.pay_amount&&Math.abs(o.pay_amount-amount)<0.001);
+          const kind=late?'late_paid':'paid_unmatched'; if(late){late.pay_status='late_paid';await saveOrder(late);}
+          await reconQueue(kind,{amount,channel,notification_id:notifyId,order_id:late?late.order_id:null,posted_at:baseEv.posted_at});
+          recordPayEvent(Object.assign({}, baseEv, {result:kind,status:202,matched:false,amount,order_id:late?late.order_id:null}));
+          return send(req, res, 202, { ok: true, matched: false, amount, recon:kind,
+          detail: late?'迟付已进人工对账队列,不自动发密钥':'no quoted order with exact amount,已进对账队列' }); }
+        if (cands.length > 1) { await reconQueue('ambiguous',{amount,channel,notification_id:notifyId,candidates:cands.map(o=>o.order_id)});
+          recordPayEvent(Object.assign({}, baseEv, {result:'ambiguous',status:409,matched:false,amount,candidates:cands.map(o=>o.order_id)}));
           return send(req, res, 409, { ok: false, matched: false, amount,
           detail: 'ambiguous amount', candidates: cands.map(o => o.order_id) }); }
         const o = cands[0];
@@ -1853,13 +1881,15 @@ const server = http.createServer(async (req, res) => {
         const requirements = clean(input.requirements, 5000);
         if (!subject || contact.length < 5 || requirements.length < 20)
           return send(req, res, 422, { ok: false, detail: '科目、联系方式（至少5位）、需求说明（至少20字）必填' });
-        const rawClientKey = clean(input.client_key, 5000);
+        const rawClientKey = clean(input.idempotency_key || input.client_key, 5000);
         const clientKey = rawClientKey ? sha(rawClientKey) : '';
         if (clientKey) {
           const dup = (await listOrders(o => o.client_key === clientKey &&
             (o.contact === contact || (userEmail && o.user_email === userEmail))))[0];
-          if (dup) return send(req, res, 200, { ok: true, dedup: true, order_id: dup.order_id,
-            status: dup.status, status_label: LABELS[dup.status] });
+          if (dup) { const ph=sha([subject,contact,requirements,clean(input.service_type,100),clean(input.tier,100)].join('|'));
+            if(dup.payload_hash && dup.payload_hash!==ph) return send(req,res,409,{ok:false,detail:'幂等键已用但下单参数不同,请换新幂等键重新下单',order_id:dup.order_id});
+            return send(req, res, 200, { ok: true, dedup: true, order_id: dup.order_id,
+            status: dup.status, status_label: LABELS[dup.status] }); }
         }
         const o = { order_id: 'BK' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase() + (seq++),
           subject, type: clean(input.type, 50), service_type: clean(input.service_type, 100),
@@ -1867,7 +1897,7 @@ const server = http.createServer(async (req, res) => {
           school: clean(input.school, 200), requirements, contact, user_email: userEmail,
           deadline: clean(input.deadline, 50) || null, notes: clean(input.notes, 2000),
           invite_code: clean(input.invite_code, 20).toUpperCase() || null,
-          client_key: clientKey || null, status: 'pending_clarify', createdAt: now(), events: [] };
+          client_key: clientKey || null, payload_hash: sha([subject,contact,requirements,clean(input.service_type,100),clean(input.tier,100)].join('|')), site_id:'baoku', pay_account_id:null, version:1, pay_status:null, status: 'pending_clarify', createdAt: now(), events: [] };
         event(o, 'created', '已提交，待问清要求');
         await saveOrder(o); notify('order_created', o);
         return send(req, res, 201, { ok: true, order_id: o.order_id, status: o.status,
@@ -3402,6 +3432,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
         return denyAdmin(req, res);
       const o = await getOrder(id);
       if (!o) return send(req, res, 404, { ok: false, detail: '订单不存在' });
+      await closeExpiredOrders([o]);
       if (req.method === 'GET' && !action) {
         if (!await canAccess(req, o, url.searchParams.get('contact')))
           return send(req, res, 200, { ok: true, order_id: o.order_id, status: o.status,
@@ -3446,19 +3477,19 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
           if (['cancelled', 'refunded', 'unlocked', 'delivered'].includes(o.status))
             return send(req, res, 409, { ok: false, detail: '这单状态不能再报价：' + o.status });
           const t = Date.now();
-          const usedPay = new Set((await listOrders(x => x.status === 'quoted' && x.order_id !== id &&
-            x.pay_amount && (!x.pay_expires_at || new Date(x.pay_expires_at).getTime() > t)))
+          const allOrders = await listOrders(); await closeExpiredOrders(allOrders);
+          const usedPay = new Set(allOrders.filter(x => x.order_id !== id && slotReserved(x,t))
             .map(x => Math.round(x.pay_amount * 100)));
           let tail = 1;
           while (tail <= 99 && usedPay.has(Math.round(amount * 100) + tail)) tail++;
-          if (tail > 99) return send(req, res, 409, { ok: false, detail: '同金额待付单太多，稍后再报价' });
-          o.quote_amount = amount; o.tail = tail;
+          if (tail > 99) return send(req, res, 503, { ok: false, detail: '同金额尾数槽位已满(含10分钟冷却),请稍后再报价', retry_after: 600 });
+          o.original_amount = amount; o.quote_amount = amount; o.tail = tail; o.pay_status='unpaid'; o.version=(o.version||1)+1;
           o.pay_amount = Math.round((amount + tail / 100) * 100) / 100;
           o.pay_stage = stage;
-          o.pay_expires_at = new Date(Date.now() + 30 * 60000).toISOString();
+          o.pay_expires_at = new Date(Date.now() + (Number(process.env.PAY_EXPIRE_MS)||30*60000)).toISOString();
           o.status = 'quoted'; o.pay_sig = paySig(o);
           /* New stage unpaid: previous stage key must not unlock or block re-issue. */
-          delete o.key_hash; delete o.key_enc; o.key_used = false; delete o.notify_id;
+          delete o.key_hash; delete o.key_enc; o.key_used = false; delete o.key_stage; delete o.notify_id; delete o.slot_cooldown_until;
           event(o, 'quoted', '报价 ' + amount + '，应付 ' + o.pay_amount + (couponApplied ? '，积分券抵' + couponApplied.applied_yuan + '元(面额' + couponApplied.yuan + '元,上限' + couponApplied.cap_yuan + '元)' : ''));
           await saveOrder(o);
           return send(req, res, 200, { ok: true, order: publicOrder(o, false), coupon: couponApplied, coupon: couponApplied,
@@ -3474,8 +3505,9 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
           const amount = Number(input.amount);
           if (o.status !== 'quoted')
             return send(req, res, 409, { ok: false, detail: '这单不在待付款状态：' + o.status });
-          if (!o.pay_amount || Math.abs(amount - o.pay_amount) >= 0.001)
-            return send(req, res, 422, { ok: false, detail: '到账金额与应付分毫不差才发密钥，应付 ' + o.pay_amount });
+          if (!o.pay_amount || Math.abs(amount - o.pay_amount) >= 0.001) { o.pay_status='amount_mismatch';
+            await reconQueue('amount_mismatch',{order_id:id,amount,expected:o.pay_amount}); await saveOrder(o);
+            return send(req, res, 422, { ok: false, detail: '到账金额与应付分毫不差才发密钥，应付 ' + o.pay_amount + ',已进对账队列' }); }
           if (o.key_hash) return send(req, res, 409, { ok: false, detail: '密钥已发过，不重复发' });
           const key = await issueKey(o, amount, clean(input.channel, 20) || 'wechat', null);
           return send(req, res, 200, { ok: true, key, order: publicOrder(o, false) });
