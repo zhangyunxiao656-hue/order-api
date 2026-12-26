@@ -485,32 +485,59 @@ function forumPublic(r, replyCount) {
     poll: r.poll ? { options: r.poll.options.map(o => ({ text: o.text, votes: (o.voters || []).length })),
       total: r.poll.options.reduce((n, o) => n + (o.voters || []).length, 0) } : null,
     views: r.views || 0, likes: (r.liked_by || []).length,
-    pinned: Boolean(r.pinned), essence: Boolean(r.essence), tags: r.tags || [],
+    pinned: Boolean(r.pinned), essence: Boolean(r.essence), tags: r.tags || [], post_status: r.post_status || 'open', price: r.price || null,
     heat: forumHeat(r, replyCount), hot: forumHeat(r, replyCount) >= 20,
-    reply_count: replyCount || 0, createdAt: r.createdAt };
+    reply_count: replyCount || 0, seed: Boolean(r.seed), createdAt: r.createdAt };
 }
 function forumHeat(r, replyCount) {
   const ageH = Math.max(1, (Date.now() - Date.parse(r.createdAt || '')) / 3600000 || 1);
   const raw = (replyCount || 0) * 4 + (r.liked_by || []).length * 3 + (r.views || 0) * 0.2 + (r.essence ? 15 : 0);
   return Math.round(raw / Math.pow(ageH + 2, 0.6) * 10) / 10;
 }
+const FORUM_LEVELS = [
+  [0,1,'新吧友','认证挂校名,发帖回复建群私聊'],
+  [20,2,'活跃吧友','解锁投票帖与资料分享'],
+  [60,3,'资深吧友','校内版块优先展示'],
+  [150,4,'吧内达人','达人标识,回复更易被采纳'],
+  [400,5,'传奇吧友','传奇标识,资料库推荐位'],
+  [650,6,'校园明星','明星标识,学校榜高亮'],
+  [1000,7,'资料大神','大神标识,资料优先审核'],
+  [1500,8,'论坛元老','元老标识,活动优先参与'],
+  [2200,9,'宝库之星','之星标识,专属勋章墙'],
+  [3200,10,'宝库守护者','守护者标识,最高荣誉'],
+];
+const FORUM_EARN = [
+  ['每日签到',2],['发帖',5],['回复',2],['被点赞',3],['帖子精华',20],
+  ['回复被采纳最佳',15],['分享资料',10],['资料被下载(每次,上限50)',2],
+  ['学完一课',3],['邀请同学(同校翻倍)',20],
+];
 function forumLevel(rows, authorId) {
-  if (!authorId) return { points: 0, level: 1, title: '新吧友' };
-  let points = 0;
+  const bd = { checkin:0, learn:0, invite:0, posts:0, replies:0, resources:0, likes:0, essence:0, best:0 };
+  if (!authorId) return { points:0, level:1, title:FORUM_LEVELS[0][2], privileges:FORUM_LEVELS[0][3],
+    progress:0, next:{ level:2, title:FORUM_LEVELS[1][2], need:FORUM_LEVELS[1][0], points_to_next:FORUM_LEVELS[1][0] }, breakdown:bd };
+  const bestIds = new Set(rows.filter(p => p.type === 'forum_post' && p.best_reply_id).map(p => p.best_reply_id));
   for (const r of rows) {
-    if (r.type === 'forum_verify' && r.verify_id === authorId) points += (r.checkins || []).length * 2 + (r.learn_done || []).length * 3 + (r.invite_bonus || 0);
+    if (r.type === 'forum_verify' && r.verify_id === authorId) {
+      bd.checkin += (r.checkins || []).length * 2;
+      bd.learn += (r.learn_done || []).length * 3;
+      bd.invite += (r.invite_bonus || 0);
+    }
     if (r.author_id !== authorId) continue;
-    if (r.type === 'forum_post') points += 5;
-    if (r.type === 'forum_reply') points += 2;
-    if (r.type === 'forum_resource' && r.approved) points += 10 + Math.min(50, (r.downloads || 0) * 2);
-    points += (r.liked_by || []).length * 3;
-    if (r.essence) points += 20;
-    if (r.type === 'forum_reply' && rows.some(p => p.type === 'forum_post' && p.best_reply_id === r.review_id)) points += 15;
+    if (r.type === 'forum_post') bd.posts += 5;
+    if (r.type === 'forum_reply') bd.replies += 2;
+    if (r.type === 'forum_resource' && r.approved) bd.resources += 10 + Math.min(50, (r.downloads || 0) * 2);
+    bd.likes += (r.liked_by || []).length * 3;
+    if (r.essence) bd.essence += 20;
+    if (r.type === 'forum_reply' && bestIds.has(r.review_id)) bd.best += 15;
   }
-  const tiers = [[0,1,'新吧友'],[20,2,'活跃吧友'],[60,3,'资深吧友'],[150,4,'吧内达人'],[400,5,'传奇吧友']];
-  let cur = tiers[0];
-  for (const t of tiers) if (points >= t[0]) cur = t;
-  return { points, level: cur[1], title: cur[2] };
+  const points = Object.values(bd).reduce((a, b) => a + b, 0);
+  let idx = 0;
+  for (let i = 0; i < FORUM_LEVELS.length; i++) if (points >= FORUM_LEVELS[i][0]) idx = i;
+  const cur = FORUM_LEVELS[idx], nxt = FORUM_LEVELS[idx + 1] || null;
+  const progress = nxt ? Math.min(100, Math.round((points - cur[0]) / (nxt[0] - cur[0]) * 100)) : 100;
+  return { points, level: cur[1], title: cur[2], privileges: cur[3], progress,
+    next: nxt ? { level: nxt[1], title: nxt[2], need: nxt[0], points_to_next: Math.max(0, nxt[0] - points) } : null,
+    breakdown: bd };
 }
 
 /* ---- 资料库/学习库/勋章/积分折扣: 粘性 ---- */
@@ -533,6 +560,63 @@ const RESOURCE_SEED = [
   {resource_id:'seed-flow',title:'下单到交付全流程说明',cat:'指南',subject:'接单',desc:'报价、付款、密钥、交付、售后一次看清。',link:'/flow',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T00:00:00.000Z'},
   {resource_id:'seed-services',title:'12类服务价格与交付清单',cat:'指南',subject:'接单',desc:'每类多少钱、交什么、改几次。',link:'/services',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T00:00:00.000Z'},
 ];
+
+/* ---- 官方种子帖: 新论坛先有内容可看可回,全部标注宝库官方,不冒充学校与学生 ---- */
+const POST_SEED = [
+  {post_id:'seed-welcome',category:'交流',pinned:true,essence:true,tags:['新人必看','版规'],
+   title:'欢迎来到宝库论坛｜先看这一帖再发帖',
+   text:'这里是各学校同学交流的地方:大论坛全校可见,校内只看同校与同校园网。\n\n发帖前先完成学校认证,帖子会挂上你的学校名,别人一看就知道你是哪所学校的。\n\n几条规矩:①不冒充学校和他人 ②二手、拼单写清价格和地点,校内面交优先 ③求助帖说清科目和卡在哪一步,回复更快 ④树洞可以匿名,但后台可溯源,别发违规内容 ⑤广告、刷单类直接隐藏。\n\n先在下面回一句:你是哪所学校的,最想在这里找什么?',
+   createdAt:'2026-12-26T06:00:00.000Z'},
+  {post_id:'seed-verify',category:'求助',pinned:true,essence:true,tags:['学校认证','新手'],
+   title:'学校认证怎么过?三种办法一次说清',
+   text:'随便填学校名是发不了帖的,必须证明你真是这个学校的。\n\n办法一:在校园网里打开认证页,系统识别到学校后一键确认。\n办法二:填校园邮箱(.edu.cn 等结尾)收验证码,学校名按邮箱域名自动填,不用自己写。\n办法三:没有校园邮箱,填学校全称和学号提交人工审核,通过后自动挂校名。\n\n认证只做一次,之后发帖、建群、私聊、分享资料都能用。卡在哪一步,回帖说清,我们帮你看。',
+   createdAt:'2026-12-26T05:50:00.000Z'},
+  {post_id:'seed-points',category:'活动',pinned:false,essence:false,tags:['签到','积分','邀请'],
+   title:'签到攒积分,100分抵1元,邀请同校翻倍',
+   text:'每天签到+2分,发帖+5分,回复+2分,分享资料+10分,学完一课+3分,回复被采纳最佳+15分。\n\n100积分抵1元,可以兑换1/3/5/10元券,下单报价时填券码直接减价。\n\n在「我的」里复制邀请链接发给同学:对方认证后你+20分、对方+10分,同校双方再各+10分,邀满3/5/10人还有阶梯奖励。先邀同班同学,校内版块马上热闹起来。',
+   createdAt:'2026-12-26T05:40:00.000Z'},
+  {post_id:'seed-library',category:'学习',pinned:false,essence:false,tags:['资料库','学习库'],
+   title:'资料库和学习库开了:先领免费的,再分享你的',
+   text:'资料库里已经放了官方样例合集、下单流程、服务清单,都是免费的。\n\n你也可以分享自己的笔记、真题、模板、课件:分享+10分,被下载一次再+2分,还可以设积分解锁,别人用积分换你的资料。\n\n学习库每天一课,简历、PPT、论文、Excel、CAD、PCB 都有,学完一课+3分。\n\n你最缺哪一科的资料?回帖写科目和年级,缺的我们优先补。',
+   createdAt:'2026-12-26T05:30:00.000Z'},
+  {post_id:'seed-ask',category:'课程',pinned:false,essence:false,tags:['提问','互助'],
+   title:'课程求助这样问,回复快一倍',
+   text:'标题写清:科目+具体问题。例:高数定积分换元这一步为什么变号?\n\n正文三件事:①题目或截图描述 ②你算到哪一步 ③卡住的是概念还是计算。\n\n只写「这题怎么做」很难有人回;把你的过程贴出来,别人一眼能指出错在哪。\n\n解决后记得采纳最佳回复,答题的同学+15分,下次更愿意帮你。',
+   createdAt:'2026-12-26T05:20:00.000Z'},
+  {post_id:'seed-kaoyan',category:'考研保研',pinned:false,essence:false,tags:['考研','保研'],
+   title:'考研保研经验帖征集:你的学校和专业',
+   text:'这个版块留给考研、保研、考公考编的同学。\n\n欢迎分享:目标院校专业、复习时间表、用过的资料、踩过的坑。只写真实经历,不卖课不引流。\n\n还没上岸的也可以提问:择校、跨考、复试准备,说清本科学校和目标,学长学姐更好对症回答。\n\n先回帖报到:本科学校+目标专业+当前进度。',
+   createdAt:'2026-12-26T05:10:00.000Z'},
+  {post_id:'seed-job',category:'就业实习',pinned:false,essence:false,tags:['实习','简历','就业'],
+   title:'实习就业互通:简历先过这一关',
+   text:'投实习前先自查简历:一页纸、经历写结果不写流水账、技能和岗位要求对得上。资料库和学习库里有简历样例可以对照。\n\n这个版块可以发:实习信息互通(写清公司、岗位、地点、截止时间)、面试复盘、内推求助。\n\n提醒:收费内推、押金培训一律别信,遇到先举报。\n\n你现在找什么方向的实习?回帖说说。',
+   createdAt:'2026-12-26T05:00:00.000Z'},
+  {post_id:'seed-secondhand',category:'二手',pinned:false,essence:false,tags:['二手','闲置'],
+   title:'二手市集规矩:标价、面交、卖出标已售',
+   text:'发二手帖请写清:物品、成色、价格、交易地点。发帖时填价格,帖子上会直接显示。\n\n交易优先校内面交,当面验货再付款;不要先转账给陌生人,不要点对方发的付款链接。\n\n卖出后点帖子状态标「已售」,免得同学白问。教材、自行车、显示器、宿舍小电器都可以出。\n\n周二二手市集日,闲置集中上架更容易卖。',
+   createdAt:'2026-12-26T04:50:00.000Z'},
+  {post_id:'seed-lost',category:'失物招领',pinned:false,essence:false,tags:['失物','招领'],
+   title:'丢东西了先发这里:时间、地点、特征',
+   text:'失物帖这样写:①什么东西 ②大概什么时候丢的 ③最后出现地点 ④明显特征。\n\n捡到东西的同学发招领帖,写清捡到时间和地点,贵重物品建议交学校失物招领处并在这里同步。\n\n找到后把帖子标「已结案」。\n\n证件类不要晒完整号码,打码后再发。',
+   createdAt:'2026-12-26T04:40:00.000Z'},
+  {post_id:'seed-carpool',category:'拼车拼单',pinned:false,essence:false,tags:['拼车','拼单'],
+   title:'拼车拼单:写清时间路线,安全第一',
+   text:'拼车帖写清:出发地、目的地、时间、还差几人、人均多少。拼单写清:买什么、截止时间、取货地点。\n\n优先同校同学,出发前在群里同步行程;价格提前说清,不要上车再加价。\n\n周五拼车拼单日,周末出行和团购集中发在这里。\n\n拼满后标「已结案」。',
+   createdAt:'2026-12-26T04:30:00.000Z'},
+  {post_id:'seed-treehole',category:'树洞',pinned:false,essence:false,tags:['树洞','匿名'],
+   title:'树洞开了:可以匿名说,但请友善',
+   text:'有些话不想挂名字说,就发树洞:发帖时勾匿名,前台只显示「匿名同学」,学校徽章保留。\n\n考试焦虑、宿舍矛盾、想家了,都可以说。回复请友善,不扒身份,不截图外传。\n\n匿名不等于免责:后台可溯源,违规内容照样处理。\n\n周三树洞夜话,今晚你想说点什么?',
+   createdAt:'2026-12-26T04:20:00.000Z'},
+  {post_id:'seed-club',category:'社团',pinned:false,essence:false,tags:['社团','活动'],
+   title:'社团招新和活动预告发这里',
+   text:'社团招新请写清:社团名、学校、招新时间地点、联系方式(站内私聊优先)。\n\n活动预告写清时间、地点、是否需要报名。活动结束后欢迎发照片和复盘,给下一届留资料。\n\n周六社团活动日,各校社团集中亮相。\n\n你参加了什么社团?回帖安利一下。',
+   createdAt:'2026-12-26T04:10:00.000Z'},
+].map(x => Object.assign({ review_id:x.post_id, order_id:x.post_id, type:'forum_post', scope:'all',
+  nickname:'宝库官方', school:'宝库官方', author_id:null, verified:true, anonymous:false,
+  views:0, liked_by:[], post_status:'open', price:null, rating:0, approved:true, status:'open', seed:true }, x));
+function seedPost(pid) { const x = POST_SEED.find(p => p.post_id === pid); return x ? JSON.parse(JSON.stringify(x)) : null; }
+function seedLikes(rows, pid) { return rows.filter(r => r.type === 'forum_seed_like' && r.post_id === pid && r.approved).map(r => r.author_id); }
+
 function forumWallet(rows, idn) {
   const lv = forumLevel(rows, idn.verify_id);
   const spent = idn.points_spent || 0;
@@ -556,8 +640,11 @@ function forumBadges(rows, idn) {
     ['resource1','📦','资料分享者','分享1份资料',resources>=1],['resource5','🗂️','资料达人','分享5份资料',resources>=5],
     ['learn5','🎓','学习之星','学完5课',learn>=5],['points100','⭐','百分俱乐部','积分满100',lv.points>=100],
     ['points500','👑','传奇之路','积分满500',lv.points>=500],['invite3','🤝','邀请达人','邀3位同学入驻',(idn.invite_count||0)>=3],
+    ['essence1','💎','精华作者','帖子被加精华',mine.some(r=>r.essence)],['likes20','❤️','人气之星','累计被赞20次',mine.reduce((a,r)=>a+(r.liked_by||[]).length,0)>=20],
+    ['level5','🏅','达人之路','升到Lv5',lv.level>=5],['invite10','🌟','邀请王者','邀10位同学入驻',(idn.invite_count||0)>=10],
   ];
-  return defs.map(d => ({ id:d[0], icon:d[1], name:d[2], desc:d[3], got:Boolean(d[4]) }));
+  const badgeProgress = { 'first-post':[posts,1], posts10:[posts,10], reply10:[replies,10], checkin7:[checkins,7], checkin30:[checkins,30], resource1:[resources,1], resource5:[resources,5], learn5:[learn,5], points100:[lv.points,100], points500:[lv.points,500], invite3:[idn.invite_count||0,3], invite10:[idn.invite_count||0,10], level5:[lv.level,5], likes20:[mine.reduce((a,r)=>a+(r.liked_by||[]).length,0),20] };
+  return defs.map(d => { const pr = badgeProgress[d[0]]; return { id:d[0], icon:d[1], name:d[2], desc:d[3], got:Boolean(d[4]), current: pr ? Math.min(pr[0], pr[1]) : (d[4] ? 1 : 0), target: pr ? pr[1] : 1 }; });
 }
 function resourcePublic(r, idn) {
   const unlocked = !r.cost || (idn && (r.author_id === idn.verify_id || (idn.resource_unlocks || []).includes(r.resource_id)));
@@ -746,7 +833,7 @@ const server = http.createServer(async (req, res) => {
         db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
         mail: mailConfigured(), mail_provider: mailProvider() || null, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous'], time: now() });
+        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -1330,6 +1417,10 @@ const server = http.createServer(async (req, res) => {
       } else {
         posts = rows.filter(r => r.type === 'forum_post' && r.approved && r.scope === scope);
         if (scope === 'lan') { const lk = lanKey(req); posts = posts.filter(r => r.lan_key === lk); }
+        if (scope === 'all' && url.searchParams.get('author') !== 'me') {
+          const allRows = await forumAllRows();
+          posts = posts.concat(POST_SEED.map(x => { const c = seedPost(x.post_id); c.liked_by = seedLikes(allRows, x.post_id); return c; }));
+        }
       }
       if (url.searchParams.get('author') === 'me') {
         const idn = await forumIdentity(req, null);
@@ -1369,7 +1460,7 @@ const server = http.createServer(async (req, res) => {
         const r = Object.assign({ review_id: pid, post_id: pid, order_id: pid, type: 'forum_post', scope, category,
           nickname, school, title, lan_key: lanKey(req), user_email: email || null,
           author_id: idn.verify_id, verified: true, anonymous: Boolean(input.anonymous), views: 0, liked_by: [], pinned: false, essence: false,
-          tags: (Array.isArray(input.tags) ? input.tags : []).map(t => clean(t, 16)).filter(Boolean).slice(0, 3),
+          tags: (Array.isArray(input.tags) ? input.tags : []).map(t => clean(t, 16)).filter(Boolean).slice(0, 3), post_status: 'open', price: (category === '二手' && Number(input.price) > 0) ? Math.min(100000, Math.round(Number(input.price))) : null,
           rating: 0, approved: true, status: 'open', createdAt: now() }, f);
         const pollOpts = (Array.isArray(input.poll_options) ? input.poll_options : [])
           .map(o => clean(o, 40)).filter(Boolean).slice(0, 6);
@@ -1377,6 +1468,7 @@ const server = http.createServer(async (req, res) => {
         if (pollOpts.length >= 2) r.poll = { options: pollOpts.map(t => ({ text: t, voters: [] })) };
         await saveReview(r);
         await forumMentions(title + ' ' + f.text, idn, pid);
+        if (scope !== 'lan') { const allRows = await forumAllRows(); for (const u of allRows.filter(x => x.type === 'forum_verify' && x.status === 'approved' && (x.follow_schools || []).includes(school))) await forumNotice(u.verify_id, idn, 'follow_school', pid, '你关注的学校有新帖:' + title); }
         notify('forum_post', { order_id: pid, status: scope, service_type: school });
         return send(req, res, 201, { ok: true, post: forumPublic(r, 0) });
       });
@@ -1385,13 +1477,14 @@ const server = http.createServer(async (req, res) => {
     if (mForumPost && req.method === 'GET' && !mForumPost[2]) {
       const pid = decodeURIComponent(mForumPost[1]);
       const rows = await forumRows();
-      const post = rows.find(r => r.type === 'forum_post' && r.post_id === pid && r.approved);
+      let post = rows.find(r => r.type === 'forum_post' && r.post_id === pid && r.approved);
+      if (!post) { post = seedPost(pid); if (post) post.liked_by = seedLikes(await forumAllRows(), pid); }
       if (!post) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
       if (post.scope === 'lan' && post.lan_key !== lanKey(req))
         return send(req, res, 403, { ok: false, detail: '这是同网局域版块的帖子，只有同校园网能看' });
       const reps = rows.filter(r => r.type === 'forum_reply' && r.post_id === pid && r.approved)
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-      post.views = (post.views || 0) + 1; saveReview(post).catch(() => {});
+      if (!post.seed) { post.views = (post.views || 0) + 1; saveReview(post).catch(() => {}); }
       return send(req, res, 200, { ok: true, post: forumPublic(post, reps.length),
         replies: reps.map(r => forumPublic(r, 0)) });
     }
@@ -1405,7 +1498,7 @@ const server = http.createServer(async (req, res) => {
         const f = forumMsgFields(input, 2000);
         if (f.error) return send(req, res, 422, { ok: false, detail: f.error });
         const rows = await forumRows();
-        const post = rows.find(r => r.type === 'forum_post' && r.post_id === pid && r.approved);
+        const post = rows.find(r => r.type === 'forum_post' && r.post_id === pid && r.approved) || seedPost(pid);
         if (!post) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
         if (post.scope === 'lan' && post.lan_key !== lanKey(req))
           return send(req, res, 403, { ok: false, detail: '同网局域版块只有同校园网能回复' });
@@ -1427,9 +1520,21 @@ const server = http.createServer(async (req, res) => {
       return readBody(req, res, 16384, async input => {
         const idn = await requireVerified(req, res, input || {}); if (!idn) return;
         const rows = await forumAllRows();
-        const target = rows.find(r => (r.post_id === pid || r.review_id === pid) &&
-          (r.type === 'forum_post' || r.type === 'forum_reply') && r.approved);
+        let target = rows.find(r => r.review_id === pid &&
+          (r.type === 'forum_post' || r.type === 'forum_reply') && r.approved) ||
+          rows.find(r => r.post_id === pid && r.type === 'forum_post' && r.approved);
+        if (!target) target = seedPost(pid);
         if (!target) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
+        if (target.seed && act === 'like') {
+          let like = rows.find(r => r.type === 'forum_seed_like' && r.post_id === pid && r.author_id === idn.verify_id);
+          if (!like) { const lid = 'FSL-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+            like = { review_id: lid, order_id: lid, type: 'forum_seed_like', post_id: pid, author_id: idn.verify_id,
+              nickname: idn.nickname, school: idn.school, rating: 0, approved: true, status: 'open', createdAt: now() };
+          } else like.approved = !like.approved;
+          await saveReview(like);
+          const likes = seedLikes(await forumAllRows(), pid).length;
+          return send(req, res, 200, { ok: true, likes, liked: Boolean(like.approved) });
+        }
         if (target.scope === 'lan' && target.lan_key !== lanKey(req))
           return send(req, res, 403, { ok: false, detail: '同网局域版块只有同校园网能操作' });
         if (act === 'like') {
@@ -1456,11 +1561,37 @@ const server = http.createServer(async (req, res) => {
           status: 'open', createdAt: now() });
         const openReports = rows.filter(r => r.type === 'forum_report' && r.post_id === target.post_id && r.status === 'open').length + 1;
         let hidden = false;
-        if (openReports >= 3 && target.type === 'forum_post') {
+        if (openReports >= 3 && target.type === 'forum_post' && !target.seed) {
           target.approved = false; target.status = 'hidden_by_reports'; await saveReview(target); hidden = true;
         }
         notify('forum_report', { order_id: target.post_id, status: String(openReports), service_type: target.school });
         return send(req, res, 201, { ok: true, reports: openReports, hidden, detail: '举报已收到，管理员会处理' });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/forum/activities') {
+      const week = [
+        { day: 1, name: '周一学习打卡', cat: '学习', desc: '晒本周计划,学完一课+3分' },
+        { day: 2, name: '周二二手市集', cat: '二手', desc: '闲置上架,标价出售,卖出记得标已售' },
+        { day: 3, name: '周三树洞夜话', cat: '树洞', desc: '匿名说说,友善回复' },
+        { day: 4, name: '周四考研就业', cat: '考研保研', desc: '经验帖、实习信息互通' },
+        { day: 5, name: '周五拼车拼单', cat: '拼车拼单', desc: '周末出行拼单,注意安全' },
+        { day: 6, name: '周六社团活动', cat: '社团', desc: '社团招新与活动预告' },
+        { day: 0, name: '周日资料分享', cat: '学习', desc: '分享资料+10分,被下载再+2' }];
+      const today = new Date(Date.now() + 8 * 3600000).getUTCDay();
+      return send(req, res, 200, { ok: true, today, activities: week.map(a => Object.assign({}, a, { is_today: a.day === today })) });
+    }
+    const mPostStatus = path.match(/^\/api\/forum\/posts\/([^/]+)\/status$/);
+    if (mPostStatus && req.method === 'POST') {
+      return readBody(req, res, 16384, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const rows = await forumRows();
+        const post = rows.find(r => r.type === 'forum_post' && r.post_id === decodeURIComponent(mPostStatus[1]) && r.approved);
+        if (!post) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
+        if (post.author_id !== idn.verify_id) return send(req, res, 403, { ok: false, detail: '只有楼主能改状态' });
+        const st = clean((input || {}).status, 20);
+        if (!['open', 'sold', 'closed'].includes(st)) return send(req, res, 422, { ok: false, detail: '状态不对' });
+        post.post_status = st; await saveReview(post);
+        return send(req, res, 200, { ok: true, post_status: st });
       });
     }
     if (req.method === 'GET' && path === '/api/forum/top10') {
@@ -1468,7 +1599,9 @@ const server = http.createServer(async (req, res) => {
       const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
       const cstDay = t => new Date(Date.parse(t || '') + 8 * 3600000).toISOString().slice(0, 10);
       const reps = rows.filter(r => r.type === 'forum_reply' && r.approved);
+      const seedRows = await forumAllRows();
       const posts = rows.filter(r => r.type === 'forum_post' && r.approved && r.scope !== 'lan')
+        .concat(POST_SEED.map(x => { const c = seedPost(x.post_id); c.liked_by = seedLikes(seedRows, x.post_id); return c; }))
         .map(r => { const rs = reps.filter(x => x.post_id === r.post_id);
           const uniq = new Set(rs.filter(x => cstDay(x.createdAt) === today).map(x => x.author_id || x.nickname)).size;
           return { r, score: uniq * 4 + rs.length + (r.liked_by || []).length * 2 + (cstDay(r.createdAt) === today ? 2 : 0), rc: rs.length }; })
@@ -1482,7 +1615,7 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, { ok: true, invite_code: idn.invite_code,
         invite_count: idn.invite_count || 0, invited: Boolean(idn.invited_by),
         link: '/forum?invite=' + idn.invite_code,
-        rule: '邀同学认证入驻:你+20分,同学+10分,同校再+10分;每人只能被邀一次' });
+        rule: '邀同学认证入驻:你+20分,同学+10分,同校再+10分;阶梯奖励邀满3人+10/5人+30/10人+50;每人只能被邀一次' });
     }
     if (req.method === 'POST' && path === '/api/forum/invite/redeem') {
       if (rateLimited(req, 10, 'forum-invite')) return send(req, res, 429, { ok: false, detail: '太频繁' });
@@ -1497,24 +1630,13 @@ const server = http.createServer(async (req, res) => {
         const sameSchool = inviter.school === idn.school;
         idn.invited_by = inviter.verify_id; idn.invite_bonus = (idn.invite_bonus || 0) + 10 + (sameSchool ? 10 : 0);
         inviter.invite_count = (inviter.invite_count || 0) + 1;
-        inviter.invite_bonus = (inviter.invite_bonus || 0) + 20 + (sameSchool ? 10 : 0);
+        const ladder = inviter.invite_count >= 10 ? 50 : inviter.invite_count >= 5 ? 30 : inviter.invite_count >= 3 ? 10 : 0;
+        inviter.invite_bonus = (inviter.invite_bonus || 0) + 20 + (sameSchool ? 10 : 0) + ladder;
         await saveReview(idn); await saveReview(inviter);
         await forumNotice(inviter.verify_id, idn, 'invite', null, '用你的邀请码入驻了');
-        return send(req, res, 200, { ok: true, same_school: sameSchool,
+        return send(req, res, 200, { ok: true, same_school: sameSchool, ladder_bonus: ladder,
           bonus: 10 + (sameSchool ? 10 : 0), detail: '邀请成功,积分已到账' });
       });
-    }
-    if (req.method === 'POST' && path === '/api/forum/checkin') {
-      const idn = await requireVerified(req, res, {}); if (!idn) return;
-      const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
-      idn.checkins = idn.checkins || [];
-      const already = idn.checkins.includes(today);
-      if (!already) { idn.checkins.push(today); idn.checkins = idn.checkins.slice(-400); await saveReview(idn); }
-      let streak = 0; const set = new Set(idn.checkins);
-      for (let i = 0; ; i++) { const d = new Date(Date.now() + 8 * 3600000 - i * 86400000).toISOString().slice(0, 10);
-        if (set.has(d)) streak++; else break; }
-      return send(req, res, 200, { ok: true, already, today, streak, total: idn.checkins.length,
-        level: forumLevel(await forumAllRows(), idn.verify_id) });
     }
     if (req.method === 'POST' && path === '/api/forum/checkin') {
       const idn = await requireVerified(req, res, {}); if (!idn) return;
@@ -1532,7 +1654,8 @@ const server = http.createServer(async (req, res) => {
       const idn = await requireVerified(req, res, {}); if (!idn) return;
       const rows = await forumRows();
       const reps = rows.filter(r => r.type === 'forum_reply' && r.approved);
-      const posts = rows.filter(r => r.type === 'forum_post' && r.approved && (idn.bookmarks || []).includes(r.post_id));
+      const posts = rows.filter(r => r.type === 'forum_post' && r.approved && (idn.bookmarks || []).includes(r.post_id))
+        .concat(POST_SEED.filter(x => (idn.bookmarks || []).includes(x.post_id)).map(x => seedPost(x.post_id)));
       return send(req, res, 200, { ok: true, posts: posts.map(r => forumPublic(r, reps.filter(x => x.post_id === r.post_id).length)) });
     }
     if (req.method === 'GET' && path === '/api/admin/forum/reports') {
@@ -1736,6 +1859,12 @@ const server = http.createServer(async (req, res) => {
       if (!already) { idn.learn_done.push(lesson.id); await saveReview(idn); }
       return send(req, res, 200, { ok:true, already, done_count:idn.learn_done.length,
         detail: already ? '这课学过了' : '学完+3积分' });
+    }
+    if (req.method === 'GET' && path === '/api/forum/levels') {
+      return send(req, res, 200, { ok:true,
+        levels: FORUM_LEVELS.map(t => ({ need:t[0], level:t[1], title:t[2], privileges:t[3] })),
+        earn: FORUM_EARN.map(e => ({ action:e[0], points:e[1] })),
+        rule:'100积分抵1元,兑换1/3/5/10元券,报价直接减,有效期30天' });
     }
     if (req.method === 'GET' && path === '/api/forum/wallet') {
       const idn = await requireVerified(req, res, {}); if (!idn) return;
