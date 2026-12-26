@@ -87,30 +87,44 @@ function safeEq(a, b) {
   const x = Buffer.from(String(a)), y = Buffer.from(String(b));
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
-function rateLimited(req, limit) {
+function rateLimited(req, limit, bucket) {
   const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(x=>x.trim()).filter(Boolean);
-  const ip = xff.length ? xff[xff.length-1] : (req.socket.remoteAddress || '');
+  const ip = (bucket || 'general') + '|' + (xff.length ? xff[xff.length-1] : (req.socket.remoteAddress || ''));
   const t = Date.now();
   const arr = (hits.get(ip) || []).filter(x => t - x < 60000);
   arr.push(t); hits.set(ip, arr);
   if (hits.size > 5000) hits.clear();
   return arr.length > (limit || 60);
 }
-function readBody(req, limit, cb) {
+function readBody(req, res, limit, cb) {
   let d = '', over = false;
-  req.on('data', c => { d += c; if (d.length > limit && !over) { over = true; cb('__too_large__'); req.destroy(); } });
-  req.on('end', () => { if (over) return; try { cb(d ? JSON.parse(d) : {}); } catch (e) { cb(null); } });
+  req.setEncoding('utf8');
+  const run = v => { try { const r = cb(v);
+    if (r && r.catch) r.catch(e => { console.error('api error', e && e.message);
+      if (res && !res.headersSent) send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' }); });
+  } catch (e) { console.error('api error', e && e.message);
+    if (res && !res.headersSent) send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' }); } };
+  req.on('data', c => { d += c; if (d.length > limit && !over) { over = true; run('__too_large__'); req.destroy(); } });
+  req.on('error', () => { if (!over) { over = true; run(null); } });
+  req.on('end', () => { if (over) return; try { run(d ? JSON.parse(d) : {}); } catch (e) { run(null); } });
 }
+/* Serialize money-path mutations (order dedup/quote/paid/notify/redeem) so two
+   concurrent callbacks cannot both match/issue on the same quoted order. */
+async function refreshOrder(o, id) { const cur = await getOrder(id);
+  if (cur && cur !== o) { for (const k of Object.keys(o)) delete o[k]; Object.assign(o, cur); } return o; }
+let payChain = Promise.resolve();
+function withPayLock(fn) { const run = () => fn(); const p = payChain.then(run, run);
+  payChain = p.then(() => {}, () => {}); return p; }
 function notify(event, order) {
   if (!WEBHOOK) return;
-  fetch(WEBHOOK, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+  fetch(WEBHOOK, { method: 'POST', signal: AbortSignal.timeout(5000), headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ event, order_id: order.order_id, status: order.status,
       subject: order.subject, amount: order.pay_amount || null, at: now() }) }).catch(() => {});
 }
 
 /* ---- Supabase REST ---- */
 async function sb(path, opts) {
-  const r = await fetch(SB_URL + '/rest/v1/' + path, Object.assign({}, opts, {
+  const r = await fetch(SB_URL + '/rest/v1/' + path, Object.assign({ signal: AbortSignal.timeout(10000) }, opts, {
     headers: Object.assign({ apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY,
       'Content-Type': 'application/json' }, (opts && opts.headers) || {}) }));
   const text = await r.text();
@@ -424,11 +438,16 @@ async function issueKey(o,amount,channel,notifyId){
   o.status=o.pay_stage==='balance'?'balance_paid':'deposit_paid';
   event(o,'paid',channel+' 到账 '+amount);await saveOrder(o);notify('order_paid',o);return key;}
 function parseAmount(input){
-  if(input.amount!=null&&Number(input.amount)>0)return Math.round(Number(input.amount)*100)/100;
-  const text=[input.title,input.text,input.content].filter(Boolean).join(' ');
-  const m=text.match(/(?:收款|到账|收入|收到)[^0-9]{0,12}([0-9]+(?:\.[0-9]{1,2})?)\s*元/)||
+  if(!input||typeof input!=='object')return null;
+  if(input.amount!=null&&input.amount!==''){const a=Number(input.amount);
+    return a>0&&a<=100000&&Math.abs(a*100-Math.round(a*100))<0.001?Math.round(a*100)/100:null;}
+  const text=[input.title,input.text,input.content].filter(Boolean).join(' ')
+    .replace(/(?<=\d),(?=\d{3}(?:\D|$))/g,'');
+  const m=text.match(/(?:收款|到账|收入|收到)[^0-9¥￥]{0,12}(?:(?:¥|￥)\s*([0-9]+(?:\.[0-9]{1,2})?)\s*元?|([0-9]+(?:\.[0-9]{1,2})?)\s*元)/)||
+          text.match(/(?:¥|￥)\s*([0-9]+(?:\.[0-9]{1,2})?)/)||
           text.match(/([0-9]+(?:\.[0-9]{1,2})?)\s*元/);
-  return m?Math.round(Number(m[1])*100)/100:null;}
+  if(!m)return null;const a=Math.round(Number(m[1]||m[2])*100)/100;
+  return a>0&&a<=100000?a:null;}
 async function canAccess(req, o, contact) {
   if (isAdmin(req)) return true;
   const email = await authUser(req);
@@ -446,13 +465,13 @@ const server = http.createServer(async (req, res) => {
         db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
         mail: mailConfigured(), mail_provider: mailProvider() || null, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify'], time: now() });
+        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
     }
     if (req.method === 'GET' && path === '/api/reviews') {
-      const rows = await listReviews(true);
+      let rows=[]; try{ rows = await listReviews(true); }catch(e){ rows=[]; }
       return send(req, res, 200, { ok: true, reviews: rows.map(r => ({ rating: r.rating, text: r.text,
         service_type: r.service_type, at: r.createdAt })) });
     }
@@ -463,13 +482,13 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, { ok: true, count: payEvents.length, events: payEvents.slice(0, limit) });
     }
     if (req.method === 'POST' && (path === '/api/pay/alipay-notify' || path === '/api/pay/notify')) {
-      if (rateLimited(req, 60)) { recordPayEvent({channel:'alipay',result:'rate_limited',status:429}); return send(req, res, 429, { ok: false, detail: 'too frequent' }); }
+      if (rateLimited(req, 60, 'pay-notify')) { recordPayEvent({channel:'alipay',result:'rate_limited',status:429}); return send(req, res, 429, { ok: false, detail: 'too frequent' }); }
       if (!NOTIFY_SECRET) { recordPayEvent({channel:'alipay',result:'not_configured',status:503}); return send(req, res, 503, { ok: false, detail: 'pay notify not configured' }); }
       if (!safeEq(req.headers['x-notify-secret'] || '', NOTIFY_SECRET)) {
         recordPayEvent({channel:'alipay',result:'bad_secret',status:403});
         return send(req, res, 403, { ok: false, detail: 'forbidden' }); }
-      return readBody(req, 65536, async input => {
-        if (!input) { recordPayEvent({channel:'alipay',result:'invalid_json',status:400}); return send(req, res, 400, { ok: false, detail: 'invalid json' }); }
+      return readBody(req, res, 65536, input => withPayLock(async () => {
+        if (!input || typeof input !== 'object') { recordPayEvent({channel:'alipay',result:'invalid_json',status:400}); return send(req, res, 400, { ok: false, detail: 'invalid json' }); }
         const channel = path.endsWith('alipay-notify') ? 'alipay' : clean(input.channel, 20) || 'alipay';
         const pkg = clean(input.package, 100);
         const baseEv = { channel, package: pkg, title: clean(input.title,200), text: clean(input.text,500),
@@ -501,11 +520,11 @@ const server = http.createServer(async (req, res) => {
         recordPayEvent(Object.assign({}, baseEv, {result:'matched',status:200,matched:true,amount,order_id:o.order_id,key_issued:true}));
         return send(req, res, 200, { ok: true, matched: true, order_id: o.order_id,
           status: o.status, key_issued: true });
-      });
+      }));
     }
     if (req.method === 'POST' && path === '/api/pay/verify') {
-      if (rateLimited(req, 30)) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
-      return readBody(req, 65536, async input => {
+      if (rateLimited(req, 30, 'pay-verify')) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
+      return readBody(req, res, 65536, async input => {
         if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
         const o = await getOrder(clean(input.order, 60));
         if (!o || !o.pay_amount) return send(req, res, 404, { ok: false, detail: '付款单不存在' });
@@ -518,8 +537,8 @@ const server = http.createServer(async (req, res) => {
     }
     /* auth: email code / forgot password */
     if (req.method === 'POST' && path === '/api/auth/send-code') {
-      if (rateLimited(req, 10)) return send(req, res, 429, { ok: false, detail: '发送太频繁，请稍后再试' });
-      return readBody(req, 65536, async input => {
+      if (rateLimited(req, 10, 'send-code')) return send(req, res, 429, { ok: false, detail: '发送太频繁，请稍后再试' });
+      return readBody(req, res, 65536, async input => {
         if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
         const email = clean(input.email, 200).toLowerCase();
         const purpose = input.purpose === 'reset' ? 'reset' : 'register';
@@ -561,8 +580,8 @@ const server = http.createServer(async (req, res) => {
       });
     }
     if (req.method === 'POST' && (path === '/api/auth/forgot' || path === '/api/auth/reset-password')) {
-      if (rateLimited(req, 10)) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
-      return readBody(req, 65536, async input => {
+      if (rateLimited(req, 10, 'forgot')) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
+      return readBody(req, res, 65536, async input => {
         if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
         const email = clean(input.email, 200).toLowerCase();
         const np = String(input.new_password || input.password || '');
@@ -584,8 +603,8 @@ const server = http.createServer(async (req, res) => {
     }
     /* auth */
     if (req.method === 'POST' && (path === '/api/auth/register' || path === '/api/auth/login')) {
-      if (rateLimited(req, 20)) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
-      return readBody(req, 65536, async input => {
+      if (rateLimited(req, 20, 'auth-orders')) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
+      return readBody(req, res, 65536, async input => {
         if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
         const email = clean(input.email, 200).toLowerCase(), pass = String(input.password || '');
         const phone = clean(input.phone, 30);
@@ -631,7 +650,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && path === '/api/auth/change-password') {
       const email = await authUser(req);
       if (!email) return send(req, res, 401, { ok: false, detail: '未登录' });
-      return readBody(req, 65536, async input => {
+      return readBody(req, res, 65536, async input => {
         const u = await getUser(email);
         if (!u || !safeEq(hashPass(String(input.old_password || ''), u.salt), u.hash))
           return send(req, res, 401, { ok: false, detail: '原密码不对' });
@@ -645,7 +664,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && path === '/api/auth/profile') {
       const email = await authUser(req);
       if (!email) return send(req, res, 401, { ok: false, detail: '未登录' });
-      return readBody(req, 65536, async input => {
+      return readBody(req, res, 65536, async input => {
         const phone = clean(input.phone, 30);
         if (phone && !/^[+0-9][0-9 -]{5,20}$/.test(phone))
           return send(req, res, 422, { ok: false, detail: '手机号格式不对' });
@@ -655,17 +674,19 @@ const server = http.createServer(async (req, res) => {
     }
     /* orders create/list */
     if (req.method === 'POST' && path === '/api/orders') {
-      if (rateLimited(req, 20)) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
+      if (rateLimited(req, 20, 'orders')) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
       const userEmail = await authUser(req);
-      return readBody(req, 65536, async input => {
-        if (!input || input === '__too_large__') return send(req, res, 400, { ok: false, detail: 'invalid json' });
+      return readBody(req, res, 65536, input => withPayLock(async () => {
+        if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
         const subject = clean(input.subject, 200), contact = clean(input.contact, 200);
         const requirements = clean(input.requirements, 5000);
         if (!subject || contact.length < 5 || requirements.length < 20)
           return send(req, res, 422, { ok: false, detail: '科目、联系方式（至少5位）、需求说明（至少20字）必填' });
-        const clientKey = clean(input.client_key, 80);
+        const rawClientKey = clean(input.client_key, 5000);
+        const clientKey = rawClientKey ? sha(rawClientKey) : '';
         if (clientKey) {
-          const dup = (await listOrders(o => o.client_key === clientKey))[0];
+          const dup = (await listOrders(o => o.client_key === clientKey &&
+            (o.contact === contact || (userEmail && o.user_email === userEmail))))[0];
           if (dup) return send(req, res, 200, { ok: true, dedup: true, order_id: dup.order_id,
             status: dup.status, status_label: LABELS[dup.status] });
         }
@@ -679,7 +700,7 @@ const server = http.createServer(async (req, res) => {
         await saveOrder(o); notify('order_created', o);
         return send(req, res, 201, { ok: true, order_id: o.order_id, status: o.status,
           status_label: LABELS[o.status] });
-      });
+      }));
     }
     if (req.method === 'GET' && path === '/api/orders') {
       if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
@@ -696,6 +717,27 @@ const server = http.createServer(async (req, res) => {
       cors(req, res);
       res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(csv);
+    }
+    if (req.method === 'POST' && path === '/api/complaints') {
+      if (rateLimited(req, 10, 'complaint')) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
+        const contact = clean(input.contact, 200), text = clean(input.text, 2000);
+        if (!contact || text.length < 5) return send(req, res, 422, { ok: false, detail: '请填联系方式，投诉内容至少5个字' });
+        const cid = 'TS-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString('hex').toUpperCase();
+        const c = { review_id: cid, complaint_id: cid, type: 'complaint', category: clean(input.type, 40),
+          order_id: clean(input.order_id, 80), contact, text, want: clean(input.want, 40),
+          rating: 0, approved: false, status: 'open', createdAt: now() };
+        /* reuse shop_reviews storage; order_id column holds unique complaint id (unique index), real order in data */
+        await saveReview(Object.assign({}, c, { order_id: cid, complaint_order_id: c.order_id }));
+        notify('complaint_created', { order_id: c.order_id || cid, status: 'complaint', service_type: c.category });
+        return send(req, res, 201, { ok: true, complaint_id: cid });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/admin/complaints') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await listReviews(false);
+      return send(req, res, 200, { ok: true, complaints: rows.filter(r => r.type === 'complaint') });
     }
     if (req.method === 'GET' && path === '/api/admin/reviews') {
       if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
@@ -742,39 +784,62 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === 'POST' && action === 'quote') {
         if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
-        return readBody(req, 65536, async input => {
+        return readBody(req, res, 65536, input => withPayLock(async () => {
+          if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
+          await refreshOrder(o, id);
           const amount = Math.round(Number(input.amount) * 100) / 100;
-          if (!(amount > 0 && amount <= 100000)) return send(req, res, 422, { ok: false, detail: '金额不对' });
-          const used = new Set((await listOrders(x => x.status === 'quoted' && x.order_id !== id))
-            .map(x => x.tail));
-          let tail = 1; while (used.has(tail) && tail < 99) tail++;
+          if (!(amount > 0 && amount <= 100000) ||
+              Math.abs(Number(input.amount) * 100 - Math.round(Number(input.amount) * 100)) >= 0.001)
+            return send(req, res, 422, { ok: false, detail: '金额不对' });
+          const stage = clean(input.stage, 20) || 'deposit';
+          if (!['deposit', 'balance'].includes(stage))
+            return send(req, res, 422, { ok: false, detail: '报价阶段不对' });
+          if (['cancelled', 'refunded', 'unlocked', 'delivered'].includes(o.status))
+            return send(req, res, 409, { ok: false, detail: '这单状态不能再报价：' + o.status });
+          const t = Date.now();
+          const usedPay = new Set((await listOrders(x => x.status === 'quoted' && x.order_id !== id &&
+            x.pay_amount && (!x.pay_expires_at || new Date(x.pay_expires_at).getTime() > t)))
+            .map(x => Math.round(x.pay_amount * 100)));
+          let tail = 1;
+          while (tail <= 99 && usedPay.has(Math.round(amount * 100) + tail)) tail++;
+          if (tail > 99) return send(req, res, 409, { ok: false, detail: '同金额待付单太多，稍后再报价' });
           o.quote_amount = amount; o.tail = tail;
           o.pay_amount = Math.round((amount + tail / 100) * 100) / 100;
-          o.pay_stage = clean(input.stage, 20) || 'deposit';
+          o.pay_stage = stage;
           o.pay_expires_at = new Date(Date.now() + 30 * 60000).toISOString();
           o.status = 'quoted'; o.pay_sig = paySig(o);
+          /* New stage unpaid: previous stage key must not unlock or block re-issue. */
+          delete o.key_hash; delete o.key_enc; o.key_used = false; delete o.notify_id;
           event(o, 'quoted', '报价 ' + amount + '，应付 ' + o.pay_amount);
           await saveOrder(o);
           return send(req, res, 200, { ok: true, order: publicOrder(o, false),
             pay_url_params: '?order=' + o.order_id + '&amount=' + o.pay_amount + '&tail=' + tail +
               (o.pay_sig ? '&sig=' + o.pay_sig : '') + '&exp=' + Date.parse(o.pay_expires_at) + '#paykey' });
-        });
+        }));
       }
       if (req.method === 'POST' && action === 'paid') {
         if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
-        return readBody(req, 65536, async input => {
+        return readBody(req, res, 65536, input => withPayLock(async () => {
+          if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
+          await refreshOrder(o, id);
           const amount = Number(input.amount);
+          if (o.status !== 'quoted')
+            return send(req, res, 409, { ok: false, detail: '这单不在待付款状态：' + o.status });
           if (!o.pay_amount || Math.abs(amount - o.pay_amount) >= 0.001)
             return send(req, res, 422, { ok: false, detail: '到账金额与应付分毫不差才发密钥，应付 ' + o.pay_amount });
           if (o.key_hash) return send(req, res, 409, { ok: false, detail: '密钥已发过，不重复发' });
           const key = await issueKey(o, amount, clean(input.channel, 20) || 'wechat', null);
           return send(req, res, 200, { ok: true, key, order: publicOrder(o, false) });
-        });
+        }));
       }
       if (req.method === 'POST' && action === 'redeem') {
-        if (rateLimited(req, 30)) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
-        return readBody(req, 65536, async input => {
+        if (rateLimited(req, 30, 'redeem')) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
+        return readBody(req, res, 65536, input => withPayLock(async () => {
+          if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
+          await refreshOrder(o, id);
           const key = clean(input.key, 40).toUpperCase();
+          if (['pending_clarify', 'quoted', 'cancelled', 'refunded'].includes(o.status))
+            return send(req, res, 422, { ok: false, detail: '这单当前阶段还没到账，不能解锁' });
           if (!/^KEY-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/.test(key))
             return send(req, res, 422, { ok: false, detail: '密钥格式不对' });
           if (!o.key_hash) return send(req, res, 422, { ok: false, detail: '这单还没发密钥，到账核对后才发' });
@@ -784,30 +849,34 @@ const server = http.createServer(async (req, res) => {
           event(o, 'unlocked', '密钥解锁交付');
           await saveOrder(o);
           return send(req, res, 200, { ok: true, order: publicOrder(o, false) });
-        });
+        }));
       }
       if (req.method === 'POST' && action === 'status') {
         if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
-        return readBody(req, 65536, async input => {
+        return readBody(req, res, 65536, input => withPayLock(async () => {
+          if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
+          await refreshOrder(o, id);
           const st = clean(input.status, 30);
           if (!LABELS[st]) return send(req, res, 422, { ok: false, detail: '状态不对' });
           o.status = st; event(o, st, clean(input.note, 300));
           await saveOrder(o);
           return send(req, res, 200, { ok: true, order: publicOrder(o, false) });
-        });
+        }));
       }
       if (req.method === 'POST' && (action === 'accept' || action === 'revise')) {
-        return readBody(req, 65536, async input => {
+        return readBody(req, res, 65536, input => withPayLock(async () => {
+          if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
+          await refreshOrder(o, id);
           if (!await canAccess(req, o, input.contact))
             return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
           o.status = action === 'accept' ? 'accepted' : 'revising';
           event(o, o.status, clean(input.note, 1000));
           await saveOrder(o); notify('order_' + o.status, o);
           return send(req, res, 200, { ok: true, order: publicOrder(o, false) });
-        });
+        }));
       }
       if (req.method === 'POST' && action === 'files') {
-        return readBody(req, MAX_FILE * 1.4 + 65536, async input => {
+        return readBody(req, res, MAX_FILE * 1.4 + 65536, async input => {
           if (!input || input === '__too_large__')
             return send(req, res, 413, { ok: false, detail: '文件太大，单个不超过3MB，大文件拆分或压缩' });
           const admin = isAdmin(req);
@@ -828,7 +897,8 @@ const server = http.createServer(async (req, res) => {
             kind, name, mime: clean(input.mime, 80) || 'application/octet-stream', size,
             data_base64: b64, createdAt: now() };
           await saveFile(f);
-          event(o, 'file', kind + ' ' + name); await saveOrder(o);
+          await withPayLock(async () => { await refreshOrder(o, id);
+            event(o, 'file', kind + ' ' + name); await saveOrder(o); });
           return send(req, res, 201, { ok: true, file_id: f.file_id, name, kind, size });
         });
       }
@@ -844,7 +914,7 @@ const server = http.createServer(async (req, res) => {
         return send(req, res, 200, { ok: true, name: f.name, mime: f.mime, data_base64: f.data_base64 });
       }
       if (req.method === 'POST' && action === 'review') {
-        return readBody(req, 65536, async input => {
+        return readBody(req, res, 65536, async input => {
           if (!await canAccess(req, o, input.contact))
             return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
           if (!['unlocked', 'delivered'].includes(o.status))
