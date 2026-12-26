@@ -70,7 +70,7 @@ function cors(req, res) {
     res.setHeader('Access-Control-Allow-Origin', o);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Admin-Token,Authorization,X-Notify-Secret');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Admin-Token,Authorization,X-Notify-Secret,X-Forum-Token');
     res.setHeader('Access-Control-Max-Age', '86400');
   }
 }
@@ -403,7 +403,7 @@ async function saveReview(r) {
 }
 async function listReviews(approvedOnly) {
   if (!USE_SB) return mem.reviews.filter(r => !approvedOnly || r.approved);
-  const rows = await sbSelect('shop_reviews', 'select=data' + (approvedOnly ? '&approved=eq.true' : '') + '&limit=200');
+  const rows = await sbSelect('shop_reviews', 'select=data' + (approvedOnly ? '&approved=eq.true' : '') + '&limit=1000');
   return rows.map(r => r.data);
 }
 function publicOrder(o, full) {
@@ -455,6 +455,205 @@ async function canAccess(req, o, contact) {
   return Boolean(contact) && safeEq(clean(contact, 200), o.contact);
 }
 
+/* ---- forum: 大论坛 + 学校版块 + 同网(局域)版块，用户挂学校名 ----
+   存储复用 shop_reviews jsonb（type=forum_post/forum_reply），不新建表。
+   局域判定：同一校园网出口 IP 网段（IPv4 /24、IPv6 前4组）哈希成 lan_key，
+   只存哈希、永不回传 IP 本身。同校同网用户自动落同一局域版块。 */
+function clientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(x => x.trim()).filter(Boolean);
+  return (xff.length ? xff[xff.length - 1] : (req.socket.remoteAddress || '')).replace(/^::ffff:/, '');
+}
+function lanKey(req) {
+  const ip = clientIp(req);
+  let net = ip;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) net = ip.split('.').slice(0, 3).join('.') + '.0/24';
+  else if (ip.includes(':')) net = ip.split(':').slice(0, 4).join(':') + '::/64';
+  return sha('lan|' + net).slice(0, 16);
+}
+const FORUM_BANNED = ['刷单', '赌博', '博彩', '裸聊', '代考', '替考', '出售答案', '卖答案'];
+function forumBad(text) { return FORUM_BANNED.some(w => text.includes(w)) || (text.match(/https?:\/\//g) || []).length > 2; }
+const FORUM_STICKERS = { laugh:'😂', cry:'😭', love:'😍', cool:'😎', think:'🤔', ok:'👌',
+  good:'👍', clap:'👏', fire:'🔥', heart:'❤️', doge:'🐶', cat:'🐱', party:'🎉', study:'📚',
+  coffee:'☕', sleep:'😴', wow:'😮', angry:'😡', shy:'🥺', salute:'🫡' };
+function forumPublic(r, replyCount) {
+  return { post_id: r.post_id || r.review_id, review_id: r.review_id, scope: r.scope, title: r.title || '', text: r.text || '',
+    nickname: r.nickname, school: r.school, category: r.category || '交流',
+    author_id: r.author_id || null, verified: Boolean(r.verified),
+    sticker: r.sticker && FORUM_STICKERS[r.sticker] ? r.sticker : null,
+    voice_data: r.voice_data || null, voice_dur: r.voice_dur || null,
+    views: r.views || 0, likes: (r.liked_by || []).length,
+    pinned: Boolean(r.pinned), essence: Boolean(r.essence), tags: r.tags || [],
+    heat: forumHeat(r, replyCount), hot: forumHeat(r, replyCount) >= 20,
+    reply_count: replyCount || 0, createdAt: r.createdAt };
+}
+function forumHeat(r, replyCount) {
+  const ageH = Math.max(1, (Date.now() - Date.parse(r.createdAt || '')) / 3600000 || 1);
+  const raw = (replyCount || 0) * 4 + (r.liked_by || []).length * 3 + (r.views || 0) * 0.2 + (r.essence ? 15 : 0);
+  return Math.round(raw / Math.pow(ageH + 2, 0.6) * 10) / 10;
+}
+function forumLevel(rows, authorId) {
+  if (!authorId) return { points: 0, level: 1, title: '新吧友' };
+  let points = 0;
+  for (const r of rows) {
+    if (r.type === 'forum_verify' && r.verify_id === authorId) points += (r.checkins || []).length * 2;
+    if (r.author_id !== authorId) continue;
+    if (r.type === 'forum_post') points += 5;
+    if (r.type === 'forum_reply') points += 2;
+    points += (r.liked_by || []).length * 3;
+    if (r.essence) points += 20;
+  }
+  const tiers = [[0,1,'新吧友'],[20,2,'活跃吧友'],[60,3,'资深吧友'],[150,4,'吧内达人'],[400,5,'传奇吧友']];
+  let cur = tiers[0];
+  for (const t of tiers) if (points >= t[0]) cur = t;
+  return { points, level: cur[1], title: cur[2] };
+}
+async function forumRows() {
+  const rows = await listReviews(false);
+  return rows.filter(r => r.type === 'forum_post' || r.type === 'forum_reply');
+}
+async function forumAllRows() {
+  const rows = await listReviews(false);
+  return rows.filter(r => String(r.type || '').startsWith('forum_'));
+}
+/* ---- 学校强审核：随便填学校名不能用 ----
+   路径1 校园邮箱：必须是 .edu.cn/.edu/.ac.cn/.sch.cn 等教育域名邮箱，收验证码证明本人持有，
+          验码通过自动认证，学校名锁定到认证记录，发帖时服务端强制用认证学校，改不了。
+   路径2 学生证：填学校全称+学号（只存哈希和尾4位，不存明文），进人工审核队列，
+          管理员在后台通过/驳回；通过前不能发帖、不能挂校名、不能进学校版块发帖。
+   认证凭证：随机 token 只回传一次，服务端只存哈希；请求头 X-Forum-Token。 */
+function validSchoolName(school) {
+  return school.length >= 4 && school.length <= 60 &&
+    /(大学|学院|中学|高中|初中|小学|学校|职校|技校|师范|医科|理工|外国语|University|College|School)/i.test(school);
+}
+function isEduEmail(email) {
+  return /^[^@\s]+@([a-z0-9-]+\.)*(edu\.cn|ac\.cn|sch\.cn|edu|edu\.[a-z]{2}|ac\.[a-z]{2})$/i.test(email);
+}
+function maskEmail(email) {
+  const at = email.indexOf('@');
+  return at > 0 ? email[0] + '***' + email.slice(at) : '***';
+}
+
+/* ---- 简便审核：系统先探，用户只补一步（全球对标 SheerID/UNiDAYS/GitHub Education）----
+   信号分级：校园网 ASN/机构名(强) > 校园邮箱域名映射学校(强,验码) > 城市/PTR(弱,仅提示)
+   强校园网且机构名能定到具体学校 -> 一键确认即通过；CERNET 等泛教育网 -> 只需校园邮箱验码，
+   学校名由邮箱域名自动填；都不行 -> 学生证人工。IP 只存哈希与机构/城市，不回传完整 IP。 */
+const EDU_DOMAIN_SCHOOL = {
+  'tsinghua.edu.cn':'清华大学','pku.edu.cn':'北京大学','ruc.edu.cn':'中国人民大学','bnu.edu.cn':'北京师范大学',
+  'buaa.edu.cn':'北京航空航天大学','bit.edu.cn':'北京理工大学','fudan.edu.cn':'复旦大学','sjtu.edu.cn':'上海交通大学',
+  'tongji.edu.cn':'同济大学','ecnu.edu.cn':'华东师范大学','zju.edu.cn':'浙江大学','nju.edu.cn':'南京大学',
+  'seu.edu.cn':'东南大学','ustc.edu.cn':'中国科学技术大学','whu.edu.cn':'武汉大学','hust.edu.cn':'华中科技大学',
+  'sysu.edu.cn':'中山大学','scut.edu.cn':'华南理工大学','xmu.edu.cn':'厦门大学','sdu.edu.cn':'山东大学',
+  'xjtu.edu.cn':'西安交通大学','nwpu.edu.cn':'西北工业大学','hit.edu.cn':'哈尔滨工业大学','jlu.edu.cn':'吉林大学',
+  'dlut.edu.cn':'大连理工大学','neu.edu.cn':'东北大学','cqu.edu.cn':'重庆大学','uestc.edu.cn':'电子科技大学',
+  'scu.edu.cn':'四川大学','hnu.edu.cn':'湖南大学','csu.edu.cn':'中南大学','tju.edu.cn':'天津大学','nankai.edu.cn':'南开大学',
+  'lzu.edu.cn':'兰州大学','ouc.edu.cn':'中国海洋大学','cau.edu.cn':'中国农业大学','bupt.edu.cn':'北京邮电大学',
+  'swjtu.edu.cn':'西南交通大学','hhu.edu.cn':'河海大学','njnu.edu.cn':'南京师范大学','ccnu.edu.cn':'华中师范大学',
+  'snnu.edu.cn':'陕西师范大学','gxu.edu.cn':'广西大学','ynu.edu.cn':'云南大学','gzu.edu.cn':'贵州大学',
+  'szu.edu.cn':'深圳大学','sustech.edu.cn':'南方科技大学','westlake.edu.cn':'西湖大学','nyu.edu':'New York University',
+  'mit.edu':'Massachusetts Institute of Technology','stanford.edu':'Stanford University','harvard.edu':'Harvard University'
+};
+function schoolFromEmail(email) {
+  const dom = String(email || '').toLowerCase().split('@')[1] || '';
+  if (EDU_DOMAIN_SCHOOL[dom]) return EDU_DOMAIN_SCHOOL[dom];
+  const parts = dom.split('.');
+  for (let i = 1; i < parts.length - 1; i++) {
+    const cand = parts.slice(i).join('.');
+    if (EDU_DOMAIN_SCHOOL[cand]) return EDU_DOMAIN_SCHOOL[cand];
+  }
+  return null;
+}
+const probeCache = new Map();
+async function probeNetwork(req) {
+  const ip = clientIp(req);
+  const test = process.env.FORUM_TEST_PROBE;
+  if (test) { try { const j = JSON.parse(test); return Object.assign({ ip_hash: sha('ip|' + ip).slice(0, 16) }, j); } catch (e) {} }
+  const hit = probeCache.get(ip);
+  if (hit && Date.now() - hit.at < 3600000) return hit.v;
+  let org = '', asn = '', city = '', region = '', country = '', ptr = '';
+  try {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 2500);
+    const r = await fetch('https://ipwho.is/' + encodeURIComponent(ip), { signal: ctl.signal });
+    clearTimeout(to);
+    const j = await r.json().catch(() => ({}));
+    if (j && j.success !== false) {
+      org = clean((j.connection && (j.connection.org || j.connection.isp)) || j.org || '', 120);
+      asn = clean(j.connection && j.connection.asn ? 'AS' + j.connection.asn : '', 20);
+      city = clean(j.city || '', 40); region = clean(j.region || '', 40); country = clean(j.country || '', 40);
+    }
+  } catch (e) {}
+  try {
+    const dns = require('dns').promises;
+    const names = await Promise.race([dns.reverse(ip), new Promise(r => setTimeout(() => r([]), 1500))]);
+    ptr = clean((names && names[0]) || '', 120);
+  } catch (e) {}
+  const hay = (org + ' ' + ptr).toLowerCase();
+  const genericEdu = /cernet|china education|教育科研|教育网/.test(hay);
+  const specificEdu = /university|college|大学|学院|中学|school/.test(hay) && !genericEdu;
+  const eduNet = genericEdu || specificEdu || /\.edu(\.cn)?\b|\.ac\.cn\b/.test(hay);
+  let suggested = null;
+  for (const dom in EDU_DOMAIN_SCHOOL) if (hay.includes(dom.replace('.edu.cn', '').replace('.edu', ''))) { suggested = EDU_DOMAIN_SCHOOL[dom]; break; }
+  if (!suggested && specificEdu) {
+    const m = (org + ' ' + ptr).match(/([\u4e00-\u9fa5]{2,20}(?:大学|学院|中学|学校))/);
+    if (m) suggested = m[1];
+  }
+  const score = specificEdu && suggested ? 90 : genericEdu ? 60 : eduNet ? 50 : city ? 10 : 0;
+  const v = { ip_hash: sha('ip|' + ip).slice(0, 16), org: org || null, asn: asn || null,
+    city: city || null, region: region || null, country: country || null, ptr: ptr || null,
+    edu_network: eduNet, generic_edu: genericEdu, specific_edu: specificEdu,
+    suggested_school: suggested, score,
+    next_step: score >= 90 ? 'one_tap' : eduNet ? 'edu_email' : 'edu_email_or_card',
+    detail: score >= 90 ? '检测到校园网，已识别学校，一键确认即可'
+      : eduNet ? '检测到教育网，填校园邮箱验码即可，学校名自动填'
+      : '当前网络识别不到学校，填校园邮箱验码或学生证审核' };
+  probeCache.set(ip, { at: Date.now(), v });
+  return v;
+}
+async function forumIdentity(req, input) {
+  const token = clean(req.headers['x-forum-token'] || (input && input.verify_token), 200);
+  if (!token) return null;
+  const rows = await forumAllRows();
+  return rows.find(r => r.type === 'forum_verify' && r.token_hash && safeEq(sha(token), r.token_hash)) || null;
+}
+async function requireVerified(req, res, input) {
+  const idn = await forumIdentity(req, input);
+  if (!idn) { send(req, res, 401, { ok: false, need_verify: true,
+    detail: '先完成学校认证才能发帖：校园邮箱验证码自动通过，或学生证人工审核' }); return null; }
+  if (idn.status !== 'approved') { send(req, res, 403, { ok: false, need_verify: true, verify_status: idn.status,
+    detail: idn.status === 'pending' ? '学校认证审核中，通过后才能发帖挂校名' : '学校认证未通过，请重新提交' }); return null; }
+  return idn;
+}
+function forumMsgFields(input, maxText) {
+  const text = clean(input.text, maxText || 2000);
+  const sticker = clean(input.sticker, 20);
+  if (sticker && !FORUM_STICKERS[sticker]) return { error: '表情包不存在' };
+  let voice = null, dur = null;
+  if (input.voice_data) {
+    const v = String(input.voice_data);
+    if (v.length > 900000) return { error: '语音太长，请控制在60秒内' };
+    if (!/^data:audio\/(webm|mp4|ogg|mpeg|x-m4a|wav);base64,[A-Za-z0-9+/=]+$/.test(v))
+      return { error: '语音格式不对' };
+    voice = v;
+    dur = Math.min(60, Math.max(1, Math.round(Number(input.voice_dur) || 1)));
+  }
+  if (!text && !sticker && !voice) return { error: '写点内容，或发表情包/语音' };
+  if (text && forumBad(text)) return { error: '内容含不允许发布的信息' };
+  return { text, sticker: sticker || null, voice_data: voice, voice_dur: dur };
+}
+function forumMsgPublic(r) {
+  return { msg_id: r.review_id, nickname: r.nickname, school: r.school, author_id: r.author_id || null,
+    verified: Boolean(r.verified), text: r.text || '',
+    sticker: r.sticker && FORUM_STICKERS[r.sticker] ? r.sticker : null,
+    voice_data: r.voice_data || null, voice_dur: r.voice_dur || null, createdAt: r.createdAt };
+}
+async function createVerification(fields) {
+  const token = crypto.randomBytes(24).toString('hex');
+  const vid = 'FV-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+  const r = Object.assign({ review_id: vid, verify_id: vid, order_id: vid, type: 'forum_verify',
+    token_hash: sha(token), rating: 0, approved: false, createdAt: now() }, fields);
+  await saveReview(r);
+  return { row: r, token };
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const path = url.pathname;
@@ -465,14 +664,14 @@ const server = http.createServer(async (req, res) => {
         db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
         mail: mailConfigured(), mail_provider: mailProvider() || null, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints'], time: now() });
+        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
     }
     if (req.method === 'GET' && path === '/api/reviews') {
       let rows=[]; try{ rows = await listReviews(true); }catch(e){ rows=[]; }
-      return send(req, res, 200, { ok: true, reviews: rows.map(r => ({ rating: r.rating, text: r.text,
+      return send(req, res, 200, { ok: true, reviews: rows.filter(r => !r.type).map(r => ({ rating: r.rating, text: r.text,
         service_type: r.service_type, at: r.createdAt })) });
     }
     if (req.method === 'GET' && (path === '/api/admin/pay-events' || path === '/api/pay/events')) {
@@ -717,6 +916,518 @@ const server = http.createServer(async (req, res) => {
       cors(req, res);
       res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(csv);
+    }
+
+    /* ---- forum school verification (strong audit) ---- */
+    if (req.method === 'GET' && path === '/api/forum/verify/probe') {
+      if (rateLimited(req, 30, 'forum-probe')) return send(req, res, 429, { ok: false, detail: '太频繁' });
+      const p = await probeNetwork(req);
+      return send(req, res, 200, Object.assign({ ok: true }, p));
+    }
+    if (req.method === 'POST' && path === '/api/forum/verify/quick') {
+      if (rateLimited(req, 10, 'forum-quick')) return send(req, res, 429, { ok: false, detail: '太频繁' });
+      return readBody(req, res, 65536, async input => {
+        const nickname = clean(input && input.nickname, 24);
+        if (!nickname) return send(req, res, 422, { ok: false, detail: '请填昵称' });
+        const p = await probeNetwork(req);
+        if (!(p.score >= 90 && p.suggested_school && validSchoolName(p.suggested_school)))
+          return send(req, res, 403, { ok: false, need_step: p.next_step, probe: p,
+            detail: '当前网络不能一键认证：' + p.detail });
+        const rows = await forumAllRows();
+        if (rows.some(r => r.type === 'forum_verify' && r.status === 'approved' && r.ip_hash === p.ip_hash && r.nickname === nickname))
+          return send(req, res, 409, { ok: false, detail: '这个昵称已在当前校园网认证过' });
+        const { row, token } = await createVerification({ nickname, school: p.suggested_school,
+          method: 'campus_network', status: 'approved', approved: true, reviewedAt: now(),
+          reviewer: 'auto-campus-net', ip_hash: p.ip_hash, net_org: p.org, net_asn: p.asn,
+          net_city: p.city, probe_score: p.score, lan_key: lanKey(req) });
+        notify('forum_verified', { order_id: row.verify_id, status: 'approved', service_type: p.suggested_school });
+        return send(req, res, 201, { ok: true, verify_id: row.verify_id, verify_token: token,
+          nickname, school: p.suggested_school, status: 'approved',
+          detail: '校园网识别通过，已挂上 ' + p.suggested_school });
+      });
+    }
+    if (req.method === 'POST' && path === '/api/forum/verify/start') {
+      if (rateLimited(req, 10, 'forum-verify')) return send(req, res, 429, { ok: false, detail: '发送太频繁，请稍后再试' });
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
+        const nickname = clean(input.nickname, 24);
+        const email = clean(input.edu_email, 200).toLowerCase();
+        const school = schoolFromEmail(email) || clean(input.school, 60);
+        if (!nickname) return send(req, res, 422, { ok: false, detail: '请填昵称' });
+        if (!validSchoolName(school)) return send(req, res, 422, { ok: false, detail: '请填学校全称，例如 XX大学 / XX中学' });
+        if (!isEduEmail(email)) return send(req, res, 422, { ok: false,
+          detail: '要用校园邮箱认证（.edu.cn / .edu / .ac.cn 结尾），普通邮箱不行；没有校园邮箱走学生证人工审核' });
+        const rows = await forumAllRows();
+        if (rows.some(r => r.type === 'forum_verify' && r.status === 'approved' && r.edu_hash === sha(email)))
+          return send(req, res, 409, { ok: false, detail: '这个校园邮箱已经认证过了' });
+        const testCode = process.env.FORUM_TEST_CODE || '';
+        if (testCode) {
+          const salt = crypto.randomBytes(8).toString('hex');
+          mailCodes.set(codeKey(email, 'school'), { hash: sha(salt + ':' + testCode), salt,
+            exp: Date.now() + 300000, attempts: 0, lastSent: Date.now(),
+            day: new Date().toISOString().slice(0, 10), count: 1 });
+          return send(req, res, 200, { ok: true, detail: '验证码已发送到校园邮箱' });
+        }
+        if (!mailConfigured()) return send(req, res, 503, { ok: false,
+          detail: '发信服务未开通，请走学生证人工审核' });
+        const key = codeKey(email, 'school'), prev = mailCodes.get(key), t = Date.now();
+        const day = new Date().toISOString().slice(0, 10);
+        if (prev && t - prev.lastSent < 60000)
+          return send(req, res, 429, { ok: false, detail: '验证码刚发过，请60秒后再试' });
+        const count = prev && prev.day === day ? prev.count : 0;
+        if (count >= 5) return send(req, res, 429, { ok: false, detail: '今天发送次数已达上限' });
+        try {
+          if (mailProvider() === 'appwrite') {
+            const tokenId = await appwriteSendCode(email);
+            mailCodes.set(key, { appwriteToken: tokenId, exp: t + 900000, attempts: 0, lastSent: t, day, count: count + 1 });
+          } else {
+            const code = String(crypto.randomInt(100000, 1000000));
+            const salt = crypto.randomBytes(8).toString('hex');
+            await sendMail(email, '宝库论坛学校认证验证码：' + code,
+              '你正在认证学校「' + school + '」，验证码 ' + code + '，5分钟内有效。不是你本人操作请忽略。');
+            mailCodes.set(key, { hash: sha(salt + ':' + code), salt, exp: t + 300000, attempts: 0, lastSent: t, day, count: count + 1 });
+          }
+          return send(req, res, 200, { ok: true, detail: '验证码已发送到校园邮箱 ' + maskEmail(email) });
+        } catch (e) { console.error('forum verify send', e.message);
+          return send(req, res, 502, { ok: false, detail: '验证码发送失败，请稍后再试或走学生证人工审核' }); }
+      });
+    }
+    if (req.method === 'POST' && path === '/api/forum/verify/confirm') {
+      if (rateLimited(req, 20, 'forum-verify-confirm')) return send(req, res, 429, { ok: false, detail: '尝试太频繁' });
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
+        const nickname = clean(input.nickname, 24);
+        const email = clean(input.edu_email, 200).toLowerCase();
+        const school = schoolFromEmail(email) || clean(input.school, 60);
+        if (!nickname || !validSchoolName(school) || !isEduEmail(email))
+          return send(req, res, 422, { ok: false, detail: '昵称、学校全称、校园邮箱都要填对' });
+        if (!await verifyCode(email, 'school', input.code))
+          return send(req, res, 401, { ok: false, detail: '验证码不对或已过期，请重新发送' });
+        const rows = await forumAllRows();
+        if (rows.some(r => r.type === 'forum_verify' && r.status === 'approved' && r.edu_hash === sha(email)))
+          return send(req, res, 409, { ok: false, detail: '这个校园邮箱已经认证过了' });
+        const { row, token } = await createVerification({ nickname, school, method: 'edu_email',
+          edu_hash: sha(email), edu_masked: maskEmail(email), status: 'approved', approved: true,
+          reviewedAt: now(), reviewer: 'auto-edu-email' });
+        notify('forum_verified', { order_id: row.verify_id, status: 'approved', service_type: school });
+        return send(req, res, 201, { ok: true, verify_id: row.verify_id, verify_token: token,
+          nickname, school, status: 'approved', detail: '学校认证通过，已挂上 ' + school });
+      });
+    }
+    if (req.method === 'POST' && path === '/api/forum/verify/apply') {
+      if (rateLimited(req, 6, 'forum-verify-apply')) return send(req, res, 429, { ok: false, detail: '提交太频繁' });
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const nickname = clean(input.nickname, 24), school = clean(input.school, 60);
+        const card = clean(input.card_no, 40).replace(/\s+/g, '');
+        const note = clean(input.note, 300);
+        if (!nickname) return send(req, res, 422, { ok: false, detail: '请填昵称' });
+        if (!validSchoolName(school)) return send(req, res, 422, { ok: false, detail: '请填学校全称，例如 XX大学 / XX中学' });
+        if (card.length < 6) return send(req, res, 422, { ok: false, detail: '请填学生证/学号（至少6位），只存哈希和尾4位供审核' });
+        const cardHash = sha(school + '|' + card);
+        const rows = await forumAllRows();
+        if (rows.some(r => r.type === 'forum_verify' && r.card_hash === cardHash && r.status !== 'rejected'))
+          return send(req, res, 409, { ok: false, detail: '这个学号已经提交过认证了' });
+        const { row, token } = await createVerification({ nickname, school, method: 'student_card',
+          card_hash: cardHash, card_last4: card.slice(-4), note, status: 'pending', lan_key: lanKey(req) });
+        notify('forum_verify_pending', { order_id: row.verify_id, status: 'pending', service_type: school });
+        return send(req, res, 201, { ok: true, verify_id: row.verify_id, verify_token: token,
+          nickname, school, status: 'pending', detail: '已提交人工审核，通过后自动挂校名' });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/forum/verify/status') {
+      const idn = await forumIdentity(req, null);
+      if (!idn) return send(req, res, 401, { ok: false, detail: '还没有学校认证' });
+      return send(req, res, 200, { ok: true, verify_id: idn.verify_id, nickname: idn.nickname,
+        school: idn.school, status: idn.status, method: idn.method,
+        detail: idn.status === 'approved' ? '已认证 ' + idn.school
+          : idn.status === 'pending' ? '审核中' : '未通过：' + (idn.reject_reason || '请重新提交') });
+    }
+    if (req.method === 'GET' && path === '/api/admin/forum/verifications') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = (await forumAllRows()).filter(r => r.type === 'forum_verify')
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+      return send(req, res, 200, { ok: true, verifications: rows.map(r => ({
+        verify_id: r.verify_id, nickname: r.nickname, school: r.school, method: r.method,
+        edu_masked: r.edu_masked || null, card_last4: r.card_last4 || null, note: r.note || '',
+        status: r.status, createdAt: r.createdAt, reviewedAt: r.reviewedAt || null })) });
+    }
+    const mVerifyReview = path.match(/^\/api\/admin\/forum\/verifications\/([^/]+)\/(approve|reject)$/);
+    if (req.method === 'POST' && mVerifyReview) {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      return readBody(req, res, 65536, async input => {
+        const rows = await forumAllRows();
+        const r = rows.find(x => x.type === 'forum_verify' && x.verify_id === decodeURIComponent(mVerifyReview[1]));
+        if (!r) return send(req, res, 404, { ok: false, detail: '认证申请不存在' });
+        if (mVerifyReview[2] === 'approve') { r.status = 'approved'; r.approved = true; }
+        else { r.status = 'rejected'; r.approved = false; r.reject_reason = clean(input && input.reason, 200) || '资料无法核实'; }
+        r.reviewedAt = now(); r.reviewer = 'admin';
+        await saveReview(r);
+        return send(req, res, 200, { ok: true, verify_id: r.verify_id, status: r.status });
+      });
+    }
+    /* ---- forum users / groups / dm ---- */
+    if (req.method === 'GET' && path === '/api/forum/users') {
+      const me = await forumIdentity(req, null);
+      const rows = (await forumAllRows()).filter(r => r.type === 'forum_verify' && r.status === 'approved');
+      return send(req, res, 200, { ok: true, users: rows
+        .filter(r => !me || r.verify_id !== me.verify_id)
+        .map(r => ({ user_id: r.verify_id, nickname: r.nickname, school: r.school, verified: true }))
+        .slice(0, 200) });
+    }
+    if (req.method === 'GET' && path === '/api/forum/groups') {
+      const me = await forumIdentity(req, null);
+      const rows = await forumAllRows();
+      const groups = rows.filter(r => r.type === 'forum_group' && r.approved);
+      const msgs = rows.filter(r => r.type === 'forum_group_msg' && r.approved);
+      return send(req, res, 200, { ok: true, groups: groups
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+        .map(g => ({ group_id: g.group_id, name: g.name, intro: g.intro || '', school: g.school,
+          owner: g.nickname, member_count: (g.members || []).length,
+          msg_count: msgs.filter(m => m.group_id === g.group_id).length,
+          joined: Boolean(me && (g.members || []).includes(me.verify_id)), createdAt: g.createdAt })) });
+    }
+    if (req.method === 'POST' && path === '/api/forum/groups') {
+      if (rateLimited(req, 6, 'forum-group')) return send(req, res, 429, { ok: false, detail: '建群太频繁' });
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        const name = clean(input.name, 40), intro = clean(input.intro, 200);
+        if (name.length < 2) return send(req, res, 422, { ok: false, detail: '群名至少2个字' });
+        if (forumBad(name + intro)) return send(req, res, 422, { ok: false, detail: '内容含不允许发布的信息' });
+        const gid = 'FG-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const g = { review_id: gid, group_id: gid, order_id: gid, type: 'forum_group', name, intro,
+          nickname: idn.nickname, school: idn.school, author_id: idn.verify_id, verified: true,
+          members: [idn.verify_id], rating: 0, approved: true, status: 'open', createdAt: now() };
+        await saveReview(g);
+        return send(req, res, 201, { ok: true, group: { group_id: gid, name, intro,
+          school: idn.school, owner: idn.nickname, member_count: 1, joined: true } });
+      });
+    }
+    const mGroup = path.match(/^\/api\/forum\/groups\/([^/]+)\/(join|messages)$/);
+    if (mGroup && req.method === 'POST' && mGroup[2] === 'join') {
+      return readBody(req, res, 65536, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const rows = await forumAllRows();
+        const g = rows.find(r => r.type === 'forum_group' && r.group_id === decodeURIComponent(mGroup[1]) && r.approved);
+        if (!g) return send(req, res, 404, { ok: false, detail: '群不存在' });
+        g.members = g.members || [];
+        if (!g.members.includes(idn.verify_id)) { g.members.push(idn.verify_id); await saveReview(g); }
+        return send(req, res, 200, { ok: true, group_id: g.group_id, member_count: g.members.length, joined: true });
+      });
+    }
+    if (mGroup && mGroup[2] === 'messages' && req.method === 'GET') {
+      const idn = await requireVerified(req, res, null); if (!idn) return;
+      const rows = await forumAllRows();
+      const g = rows.find(r => r.type === 'forum_group' && r.group_id === decodeURIComponent(mGroup[1]) && r.approved);
+      if (!g) return send(req, res, 404, { ok: false, detail: '群不存在' });
+      if (!(g.members || []).includes(idn.verify_id))
+        return send(req, res, 403, { ok: false, detail: '先加入这个群才能看消息' });
+      const msgs = rows.filter(r => r.type === 'forum_group_msg' && r.group_id === g.group_id && r.approved)
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt))).slice(-200);
+      return send(req, res, 200, { ok: true, group: { group_id: g.group_id, name: g.name,
+        member_count: (g.members || []).length }, messages: msgs.map(forumMsgPublic) });
+    }
+    if (mGroup && mGroup[2] === 'messages' && req.method === 'POST') {
+      if (rateLimited(req, 30, 'forum-group-msg')) return send(req, res, 429, { ok: false, detail: '发消息太频繁' });
+      return readBody(req, res, 1200000, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        const rows = await forumAllRows();
+        const g = rows.find(r => r.type === 'forum_group' && r.group_id === decodeURIComponent(mGroup[1]) && r.approved);
+        if (!g) return send(req, res, 404, { ok: false, detail: '群不存在' });
+        if (!(g.members || []).includes(idn.verify_id))
+          return send(req, res, 403, { ok: false, detail: '先加入这个群才能发消息' });
+        const f = forumMsgFields(input, 2000);
+        if (f.error) return send(req, res, 422, { ok: false, detail: f.error });
+        const mid = 'FM-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const m = Object.assign({ review_id: mid, order_id: mid, type: 'forum_group_msg', group_id: g.group_id,
+          nickname: idn.nickname, school: idn.school, author_id: idn.verify_id, verified: true,
+          rating: 0, approved: true, status: 'open', createdAt: now() }, f);
+        await saveReview(m);
+        return send(req, res, 201, { ok: true, message: forumMsgPublic(m) });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/forum/dm') {
+      const idn = await requireVerified(req, res, null); if (!idn) return;
+      const rows = await forumAllRows();
+      const users = {}; rows.filter(r => r.type === 'forum_verify' && r.status === 'approved')
+        .forEach(r => { users[r.verify_id] = r; });
+      const byPeer = {};
+      rows.filter(r => r.type === 'forum_dm' && r.approved &&
+          (r.from_id === idn.verify_id || r.to_id === idn.verify_id))
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+        .forEach(m => { const peer = m.from_id === idn.verify_id ? m.to_id : m.from_id;
+          const c = byPeer[peer] = byPeer[peer] || { peer_id: peer, unread: 0 };
+          c.last_text = m.sticker ? '[表情包]' : m.voice_data ? '[语音]' : (m.text || '').slice(0, 60);
+          c.last_at = m.createdAt;
+          if (m.to_id === idn.verify_id && !m.read) c.unread++; });
+      return send(req, res, 200, { ok: true, conversations: Object.values(byPeer)
+        .map(c => Object.assign(c, { nickname: users[c.peer_id] ? users[c.peer_id].nickname : '已注销',
+          school: users[c.peer_id] ? users[c.peer_id].school : '' }))
+        .sort((a, b) => String(b.last_at).localeCompare(String(a.last_at))) });
+    }
+    const mDm = path.match(/^\/api\/forum\/dm\/([^/]+)$/);
+    if (mDm && req.method === 'GET') {
+      const idn = await requireVerified(req, res, null); if (!idn) return;
+      const peerId = decodeURIComponent(mDm[1]);
+      const rows = await forumAllRows();
+      const peer = rows.find(r => r.type === 'forum_verify' && r.verify_id === peerId && r.status === 'approved');
+      if (!peer) return send(req, res, 404, { ok: false, detail: '对方不存在或未认证' });
+      const msgs = rows.filter(r => r.type === 'forum_dm' && r.approved &&
+          ((r.from_id === idn.verify_id && r.to_id === peerId) || (r.from_id === peerId && r.to_id === idn.verify_id)))
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt))).slice(-200);
+      for (const m of msgs) if (m.to_id === idn.verify_id && !m.read) { m.read = true; await saveReview(m); }
+      return send(req, res, 200, { ok: true, peer: { user_id: peer.verify_id, nickname: peer.nickname,
+        school: peer.school }, messages: msgs.map(m => Object.assign(forumMsgPublic(m),
+        { mine: m.from_id === idn.verify_id })) });
+    }
+    if (req.method === 'POST' && path === '/api/forum/dm') {
+      if (rateLimited(req, 30, 'forum-dm')) return send(req, res, 429, { ok: false, detail: '发消息太频繁' });
+      return readBody(req, res, 1200000, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        const peerId = clean(input.to_id, 60);
+        if (!peerId || peerId === idn.verify_id)
+          return send(req, res, 422, { ok: false, detail: '不能私聊自己' });
+        const rows = await forumAllRows();
+        const peer = rows.find(r => r.type === 'forum_verify' && r.verify_id === peerId && r.status === 'approved');
+        if (!peer) return send(req, res, 404, { ok: false, detail: '对方不存在或未认证' });
+        const f = forumMsgFields(input, 2000);
+        if (f.error) return send(req, res, 422, { ok: false, detail: f.error });
+        const mid = 'FD-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const m = Object.assign({ review_id: mid, order_id: mid, type: 'forum_dm',
+          from_id: idn.verify_id, to_id: peerId, nickname: idn.nickname, school: idn.school,
+          author_id: idn.verify_id, verified: true, read: false,
+          rating: 0, approved: true, status: 'open', createdAt: now() }, f);
+        await saveReview(m);
+        return send(req, res, 201, { ok: true, message: Object.assign(forumMsgPublic(m), { mine: true }) });
+      });
+    }
+    /* ---- forum routes ---- */
+    if (req.method === 'GET' && path === '/api/forum/me') {
+      const rows = await forumRows();
+      const lk = lanKey(req);
+      const idn = await forumIdentity(req, null);
+      return send(req, res, 200, { ok: true, lan_id: lk.slice(0, 6),
+        lan_posts: rows.filter(r => r.type === 'forum_post' && r.scope === 'lan' && r.lan_key === lk && r.approved).length,
+        verified: Boolean(idn && idn.status === 'approved'),
+        verify_status: idn ? idn.status : null,
+        nickname: idn ? idn.nickname : null, school: idn ? idn.school : null,
+        user_id: idn ? idn.verify_id : null, stickers: Object.keys(FORUM_STICKERS),
+        level: idn ? forumLevel(await forumAllRows(), idn.verify_id) : null,
+        bookmarks: idn ? (idn.bookmarks || []) : [],
+        checkin: idn ? { today: (idn.checkins || []).includes(new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)),
+          total: (idn.checkins || []).length } : null });
+    }
+    if (req.method === 'GET' && path === '/api/forum/schools') {
+      const rows = (await forumRows()).filter(r => r.approved && r.school);
+      const by = {};
+      for (const r of rows) { const s = by[r.school] = by[r.school] || { school: r.school, posts: 0, users: new Set() };
+        if (r.type === 'forum_post') s.posts++; if (r.verified && r.author_id) s.users.add(r.author_id); else if (r.nickname) s.users.add(r.nickname); }
+      const schools = Object.values(by).map(s => ({ school: s.school, posts: s.posts, users: s.users.size }))
+        .sort((a, b) => b.posts - a.posts || b.users - a.users).slice(0, 100);
+      return send(req, res, 200, { ok: true, schools });
+    }
+    if (req.method === 'GET' && path === '/api/forum/posts') {
+      const scope = ['all', 'school', 'lan', 'campus'].includes(url.searchParams.get('scope')) ? url.searchParams.get('scope') : 'all';
+      const school = clean(url.searchParams.get('school'), 60);
+      const q = clean(url.searchParams.get('q'), 60).toLowerCase();
+      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 50));
+      const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+      const rows = await forumRows();
+      const replies = rows.filter(r => r.type === 'forum_reply' && r.approved);
+      let posts;
+      if (scope === 'campus' || scope === 'school') {
+        /* 校内合并: 同校帖 + 同校园网帖, 一个版块 */
+        const lk = lanKey(req);
+        posts = rows.filter(r => r.type === 'forum_post' && r.approved &&
+          ((r.scope === 'school' && school && r.school === school) ||
+           (r.scope === 'lan' && r.lan_key === lk)));
+      } else {
+        posts = rows.filter(r => r.type === 'forum_post' && r.approved && r.scope === scope);
+        if (scope === 'lan') { const lk = lanKey(req); posts = posts.filter(r => r.lan_key === lk); }
+      }
+      if (url.searchParams.get('author') === 'me') {
+        const idn = await forumIdentity(req, null);
+        posts = idn ? rows.filter(r => r.type === 'forum_post' && r.approved && r.author_id === idn.verify_id) : [];
+      }
+      if (q) posts = posts.filter(r => (r.title + ' ' + r.text + ' ' + r.school + ' ' + r.nickname + ' ' + (r.tags || []).join(' ')).toLowerCase().includes(q));
+      const cat = clean(url.searchParams.get('category'), 20);
+      if (cat) posts = posts.filter(r => (r.category || '交流') === cat);
+      const sort = url.searchParams.get('sort') || 'new';
+      const rc = r => replies.filter(x => x.post_id === r.post_id).length;
+      if (sort === 'essence') posts = posts.filter(r => r.essence);
+      posts.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) ||
+        (sort === 'hot' || sort === 'essence' ? forumHeat(b, rc(b)) - forumHeat(a, rc(a)) : 0) ||
+        String(b.createdAt).localeCompare(String(a.createdAt)));
+      const total = posts.length;
+      return send(req, res, 200, { ok: true, scope, total, posts: posts.slice(offset, offset + limit)
+        .map(r => { const rs = replies.filter(x => x.post_id === r.post_id);
+          const p = forumPublic(r, rs.length);
+          p.last_reply_at = rs.length ? rs.map(x => x.createdAt).sort().pop() : r.createdAt;
+          return p; }) });
+    }
+    if (req.method === 'POST' && path === '/api/forum/posts') {
+      if (rateLimited(req, 6, 'forum-post')) return send(req, res, 429, { ok: false, detail: '发帖太频繁，请稍后再试' });
+      return readBody(req, res, 1200000, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        const nickname = idn.nickname, school = idn.school;
+        const title = clean(input.title, 80);
+        const scope = input.scope === 'campus' ? 'school' : (['all', 'school', 'lan'].includes(input.scope) ? input.scope : 'all');
+        const category = ['交流', '学习', '校园', '求助', '活动', '闲聊'].includes(input.category) ? input.category : '交流';
+        if (title.length < 2) return send(req, res, 422, { ok: false, detail: '标题至少2个字' });
+        if (forumBad(title)) return send(req, res, 422, { ok: false, detail: '内容含不允许发布的信息' });
+        const f = forumMsgFields(input, 3000);
+        if (f.error) return send(req, res, 422, { ok: false, detail: f.error });
+        const pid = 'FP-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const email = await authUser(req);
+        const r = Object.assign({ review_id: pid, post_id: pid, order_id: pid, type: 'forum_post', scope, category,
+          nickname, school, title, lan_key: lanKey(req), user_email: email || null,
+          author_id: idn.verify_id, verified: true, views: 0, liked_by: [], pinned: false, essence: false,
+          tags: (Array.isArray(input.tags) ? input.tags : []).map(t => clean(t, 16)).filter(Boolean).slice(0, 3),
+          rating: 0, approved: true, status: 'open', createdAt: now() }, f);
+        await saveReview(r);
+        notify('forum_post', { order_id: pid, status: scope, service_type: school });
+        return send(req, res, 201, { ok: true, post: forumPublic(r, 0) });
+      });
+    }
+    const mForumPost = path.match(/^\/api\/forum\/posts\/([^/]+)(\/replies)?$/);
+    if (mForumPost && req.method === 'GET' && !mForumPost[2]) {
+      const pid = decodeURIComponent(mForumPost[1]);
+      const rows = await forumRows();
+      const post = rows.find(r => r.type === 'forum_post' && r.post_id === pid && r.approved);
+      if (!post) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
+      if (post.scope === 'lan' && post.lan_key !== lanKey(req))
+        return send(req, res, 403, { ok: false, detail: '这是同网局域版块的帖子，只有同校园网能看' });
+      const reps = rows.filter(r => r.type === 'forum_reply' && r.post_id === pid && r.approved)
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      post.views = (post.views || 0) + 1; saveReview(post).catch(() => {});
+      return send(req, res, 200, { ok: true, post: forumPublic(post, reps.length),
+        replies: reps.map(r => forumPublic(r, 0)) });
+    }
+    if (mForumPost && req.method === 'POST' && mForumPost[2]) {
+      if (rateLimited(req, 12, 'forum-reply')) return send(req, res, 429, { ok: false, detail: '回复太频繁，请稍后再试' });
+      const pid = decodeURIComponent(mForumPost[1]);
+      return readBody(req, res, 1200000, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        const nickname = idn.nickname, school = idn.school;
+        const f = forumMsgFields(input, 2000);
+        if (f.error) return send(req, res, 422, { ok: false, detail: f.error });
+        const rows = await forumRows();
+        const post = rows.find(r => r.type === 'forum_post' && r.post_id === pid && r.approved);
+        if (!post) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
+        if (post.scope === 'lan' && post.lan_key !== lanKey(req))
+          return send(req, res, 403, { ok: false, detail: '同网局域版块只有同校园网能回复' });
+        const rid = 'FR-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const r = Object.assign({ review_id: rid, post_id: pid, order_id: rid, type: 'forum_reply', scope: post.scope,
+          nickname, school, title: '', lan_key: lanKey(req),
+          author_id: idn.verify_id, verified: true,
+          rating: 0, approved: true, status: 'open', createdAt: now() }, f);
+        await saveReview(r);
+        return send(req, res, 201, { ok: true, reply: forumPublic(r, 0) });
+      });
+    }
+    const mForumAct = path.match(/^\/api\/forum\/posts\/([^/]+)\/(like|bookmark|report)$/);
+    if (mForumAct && req.method === 'POST') {
+      if (rateLimited(req, 60, 'forum-act')) return send(req, res, 429, { ok: false, detail: '操作太频繁' });
+      const pid = decodeURIComponent(mForumAct[1]), act = mForumAct[2];
+      return readBody(req, res, 16384, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const rows = await forumAllRows();
+        const target = rows.find(r => (r.post_id === pid || r.review_id === pid) &&
+          (r.type === 'forum_post' || r.type === 'forum_reply') && r.approved);
+        if (!target) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
+        if (target.scope === 'lan' && target.lan_key !== lanKey(req))
+          return send(req, res, 403, { ok: false, detail: '同网局域版块只有同校园网能操作' });
+        if (act === 'like') {
+          target.liked_by = target.liked_by || [];
+          const i = target.liked_by.indexOf(idn.verify_id);
+          if (i >= 0) target.liked_by.splice(i, 1); else target.liked_by.push(idn.verify_id);
+          await saveReview(target);
+          return send(req, res, 200, { ok: true, likes: target.liked_by.length, liked: i < 0 });
+        }
+        if (act === 'bookmark') {
+          idn.bookmarks = idn.bookmarks || [];
+          const i = idn.bookmarks.indexOf(target.post_id);
+          if (i >= 0) idn.bookmarks.splice(i, 1); else idn.bookmarks.push(target.post_id);
+          await saveReview(idn);
+          return send(req, res, 200, { ok: true, bookmarked: i < 0, bookmarks: idn.bookmarks });
+        }
+        const dup = rows.some(r => r.type === 'forum_report' && r.post_id === target.post_id &&
+          r.reporter_id === idn.verify_id && r.status === 'open');
+        if (dup) return send(req, res, 200, { ok: true, detail: '已举报，管理员会处理' });
+        const rid = 'FREP-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString('hex').toUpperCase();
+        await saveReview({ review_id: rid, order_id: rid, type: 'forum_report', post_id: target.post_id,
+          target_id: target.review_id, reporter_id: idn.verify_id, nickname: idn.nickname, school: idn.school,
+          reason: clean((input || {}).reason, 40) || '违规内容', rating: 0, approved: false,
+          status: 'open', createdAt: now() });
+        const openReports = rows.filter(r => r.type === 'forum_report' && r.post_id === target.post_id && r.status === 'open').length + 1;
+        let hidden = false;
+        if (openReports >= 3 && target.type === 'forum_post') {
+          target.approved = false; target.status = 'hidden_by_reports'; await saveReview(target); hidden = true;
+        }
+        notify('forum_report', { order_id: target.post_id, status: String(openReports), service_type: target.school });
+        return send(req, res, 201, { ok: true, reports: openReports, hidden, detail: '举报已收到，管理员会处理' });
+      });
+    }
+    if (req.method === 'POST' && path === '/api/forum/checkin') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+      idn.checkins = idn.checkins || [];
+      const already = idn.checkins.includes(today);
+      if (!already) { idn.checkins.push(today); idn.checkins = idn.checkins.slice(-400); await saveReview(idn); }
+      let streak = 0; const set = new Set(idn.checkins);
+      for (let i = 0; ; i++) { const d = new Date(Date.now() + 8 * 3600000 - i * 86400000).toISOString().slice(0, 10);
+        if (set.has(d)) streak++; else break; }
+      return send(req, res, 200, { ok: true, already, today, streak, total: idn.checkins.length,
+        level: forumLevel(await forumAllRows(), idn.verify_id) });
+    }
+    if (req.method === 'POST' && path === '/api/forum/checkin') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+      idn.checkins = idn.checkins || [];
+      const already = idn.checkins.includes(today);
+      if (!already) { idn.checkins.push(today); idn.checkins = idn.checkins.slice(-400); await saveReview(idn); }
+      let streak = 0; const set = new Set(idn.checkins);
+      for (let i = 0; ; i++) { const d = new Date(Date.now() + 8 * 3600000 - i * 86400000).toISOString().slice(0, 10);
+        if (set.has(d)) streak++; else break; }
+      return send(req, res, 200, { ok: true, already, today, streak, total: idn.checkins.length,
+        level: forumLevel(await forumAllRows(), idn.verify_id) });
+    }
+    if (req.method === 'GET' && path === '/api/forum/bookmarks') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      const rows = await forumRows();
+      const reps = rows.filter(r => r.type === 'forum_reply' && r.approved);
+      const posts = rows.filter(r => r.type === 'forum_post' && r.approved && (idn.bookmarks || []).includes(r.post_id));
+      return send(req, res, 200, { ok: true, posts: posts.map(r => forumPublic(r, reps.filter(x => x.post_id === r.post_id).length)) });
+    }
+    if (req.method === 'GET' && path === '/api/admin/forum/reports') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = (await forumAllRows()).filter(r => r.type === 'forum_report');
+      return send(req, res, 200, { ok: true, reports: rows.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))) });
+    }
+    const mForumPin = path.match(/^\/api\/admin\/forum\/([^/]+)\/(pin|essence)$/);
+    if (req.method === 'POST' && mForumPin) {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await forumRows();
+      const r = rows.find(x => x.post_id === decodeURIComponent(mForumPin[1]) && x.type === 'forum_post');
+      if (!r) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
+      if (mForumPin[2] === 'pin') r.pinned = !r.pinned; else r.essence = !r.essence;
+      await saveReview(r);
+      return send(req, res, 200, { ok: true, pinned: Boolean(r.pinned), essence: Boolean(r.essence) });
+    }
+    const mForumHide = path.match(/^\/api\/admin\/forum\/([^/]+)\/hide$/);
+    if (req.method === 'POST' && mForumHide) {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await listReviews(false);
+      const r = rows.find(x => x.review_id === decodeURIComponent(mForumHide[1]) &&
+        String(x.type || '').startsWith('forum_') && x.type !== 'forum_verify');
+      if (!r) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
+      r.approved = false; r.status = 'hidden'; await saveReview(r);
+      return send(req, res, 200, { ok: true });
     }
     if (req.method === 'POST' && path === '/api/complaints') {
       if (rateLimited(req, 10, 'complaint')) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
