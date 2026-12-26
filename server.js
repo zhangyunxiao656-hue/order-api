@@ -783,19 +783,29 @@ function leaderboardData(rows, meId){
   const userTop=ranked.slice(0,20).map((x,i)=>{ const {_id,_at,...pub}=x; return Object.assign({rank:i+1},pub); });
   const stats={}; rows.filter(r=>r.type==='forum_resource_stat').forEach(r=>{ stats[r.resource_id]=new Set(r.downloaded_by||[]); });
   const allRes=RESOURCE_SEED.concat(rows.filter(r=>r.type==='forum_resource'&&r.approved));
-  const downloads=allRes.map(r=>{
+  const dlAll=allRes.map(r=>{
     const uniq=new Set([...(r.downloaded_by||[]),...((stats[r.resource_id]||new Set()))]);
     if(r.author_id) uniq.delete(r.author_id);
-    const dl=Math.max(r.downloads||0, uniq.size);
+    const dl=uniq.size;
     return { resource_id:r.resource_id, title:r.title, cat:r.cat, subject:r.subject||'',
       nickname:r.nickname, school:r.school, downloads:dl, unique_downloads:uniq.size,
       likes:(r.liked_by||[]).filter(x=>x!==r.author_id).length, cost:r.cost||0, seed:Boolean(r.seed) };
-  }).sort((a,b)=>b.downloads-a.downloads||b.likes-a.likes||String(a.title).localeCompare(String(b.title)))
-    .slice(0,20).map((x,i)=>Object.assign({rank:i+1},x));
-  return { users:userTop, downloads,
+  });
+  const byDl=(a,b)=>b.downloads-a.downloads||b.likes-a.likes||String(a.title).localeCompare(String(b.title));
+  const downloads=dlAll.filter(x=>x.downloads>0).sort(byDl).slice(0,20).map((x,i)=>Object.assign({rank:i+1},x));
+  const official_downloads=dlAll.filter(x=>x.seed&&x.downloads>0).sort(byDl).slice(0,20).map((x,i)=>Object.assign({rank:i+1},x));
+  const verified_users=rows.filter(r=>r.type==='forum_verify'&&r.status==='approved'
+    && identityOf(r)!=='official' && identityOf(r)!=='visitor').length;
+  const total_downloads=dlAll.reduce((n,x)=>n+x.downloads,0);
+  return { users:userTop, downloads, official_downloads,
     me: meIdx>=0?{rank:meIdx+1,total:ranked.length,score:ranked[meIdx].score,points:ranked[meIdx].points}:null,
-    total_users:ranked.length,
-    rule:'用户榜按防刷分排:发帖每天最多计3帖、回复每天最多计10条,签到/学习/邀请/点赞/精华/最佳/资料各有封顶;资料榜按去重下载人数排,自己下载不算。官方与访客不入榜。' };
+    total_users:ranked.length, verified_users,
+    total_resources:allRes.length, official_resources:RESOURCE_SEED.length,
+    user_resources:allRes.length-RESOURCE_SEED.length, total_downloads,
+    basis:'real-dedup-downloads-only',
+    users_empty_hint: ranked.length?null:('暂无同学入榜。当前真实已认证 '+verified_users+' 人,完成学校认证、发帖或分享资料后会出现在这里,不造假排名。'),
+    downloads_empty_hint: downloads.length?null:('暂无真实下载记录。官方资料 '+RESOURCE_SEED.length+' 份、资料共 '+allRes.length+' 份,有人真实下载后按去重人数上榜,0下载不排名。'),
+    rule:'真实口径:用户榜只含真实已认证同学,按防刷分排(发帖每天最多计3帖、回复每天最多计10条,各项封顶),官方与访客不入榜;资料榜只按真实去重下载人数排,自己下载不算,0下载不入榜,不造假用户与下载。' };
 }
 
 /* ---- 资料库/学习库/勋章/积分折扣: 粘性 ---- */
@@ -849,6 +859,24 @@ const RESOURCE_SEED = [
   {resource_id:'seed-ext-openstax',title:'OpenStax:免费开放教材',cat:'课件',subject:'教材',desc:'莱斯大学开放教材,数学/物理/生物等免费下载。来源:OpenStax,核验2026-12-26。',link:'https://openstax.org/',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T08:20:00.000Z'},
   {resource_id:'seed-ext-khan',title:'可汗学院:数学科学免费课程',cat:'课件',subject:'开放课程',desc:'Khan Academy免费课程与练习。来源:Khan Academy,核验2026-12-26。',link:'https://www.khanacademy.org/',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T08:20:00.000Z'},
   {resource_id:'seed-ext-cet-outline',title:'四六级考试大纲公开文本',cat:'真题',subject:'英语/四六级',desc:'大纲结构/题型/分值公开文本,备考先看大纲。来源:维基文库公开文本,核验2026-12-26。',link:'https://zh.wikisource.org/wiki/%E5%85%A8%E5%9B%BD%E5%A4%A7%E5%AD%A6%E8%8B%B1%E8%AF%AD%E5%9B%9B%E3%80%81%E5%85%AD%E7%BA%A7%E8%80%83%E8%AF%95%E5%A4%A7%E7%BA%B2',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T08:20:00.000Z'},
+  {resource_id:'seed-lib-business-plan',title:'创业计划书框架:校园项目示例',cat:'模板',subject:'创业/商赛',desc:'问题方案市场财务风险六章计划书骨架。',link:'/resources/business-plan.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-marketing-plan',title:'营销策划框架:虚拟品牌示例',cat:'模板',subject:'营销/策划',desc:'目标人群渠道预算复盘五步策划骨架。',link:'/resources/marketing-plan.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-internship-report',title:'实习报告与实习总结模板',cat:'模板',subject:'实习/求职',desc:'岗位工作收获问题四段模板与量化写法。',link:'/resources/internship-report.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-lab-report',title:'实验报告模板与写法',cat:'模板',subject:'实验报告/工科',desc:'目的原理步骤数据误差分析六段模板。',link:'/resources/lab-report.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-accounting-basics',title:'会计基础入门框架',cat:'教程',subject:'会计/经管',desc:'借贷记账/科目/报表三块入门地图。',link:'/resources/accounting-basics.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-teacher-cert',title:'教师资格证备考框架',cat:'指南',subject:'教资',desc:'综合素质/教育知识/学科三科复习顺序。',link:'/resources/teacher-cert.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-civil-service-exam',title:'考公行测备考框架',cat:'指南',subject:'考公/行测',desc:'言语/判断/数量/资料分析模块打法与时间分配。',link:'/resources/civil-service-exam.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-kaoyan-math',title:'考研数学复习框架',cat:'指南',subject:'考研/数学',desc:'基础/强化/冲刺三阶段与错题本用法。',link:'/resources/kaoyan-math.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-kaoyan-english',title:'考研英语阅读方法框架',cat:'教程',subject:'考研/英语',desc:'定位/同义替换/选项排除阅读打法与时间分配。',link:'/resources/kaoyan-english.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-english-listening',title:'英语听力训练法:精听与泛听',cat:'教程',subject:'英语/听力',desc:'每天30分钟精听步骤与错因记录表。',link:'/resources/english-listening.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-english-writing',title:'英语写作框架:四六级与考研通用',cat:'教程',subject:'英语/写作',desc:'观点/图表/书信三类作文骨架与自查表。',link:'/resources/english-writing.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-computer-network',title:'计算机网络考点提纲',cat:'笔记',subject:'计算机网络',desc:'分层模型/TCP与UDP/IP子网/应用层协议考点。',link:'/resources/computer-network.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-operating-system',title:'操作系统考点提纲',cat:'笔记',subject:'操作系统/计算机',desc:'进程线程/调度/死锁/内存/文件系统考点清单。',link:'/resources/operating-system.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-data-structure',title:'数据结构考点提纲',cat:'笔记',subject:'数据结构/计算机',desc:'线性表/树/图/查找排序考点与复杂度速记。',link:'/resources/data-structure.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-c-language',title:'C语言入门与期末复习路线',cat:'教程',subject:'C语言/编程',desc:'指针/数组/结构体/文件四块考点与练习顺序。',link:'/resources/c-language.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-circuit-analysis',title:'电路分析考点提纲',cat:'笔记',subject:'电路/电子',desc:'基尔霍夫/等效变换/正弦稳态/三相电路考点清单。',link:'/resources/circuit-analysis.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-college-physics',title:'大学物理考点提纲:力学与电磁学',cat:'笔记',subject:'大学物理',desc:'质点刚体/振动波动/静电场磁场考点与解题顺序。',link:'/resources/college-physics.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-gaoshu-lower',title:'高数期末考点提纲:下册',cat:'笔记',subject:'高数/数学',desc:'多元微积分/重积分/级数/曲线曲面积分考点与题型清单。',link:'/resources/gaoshu-lower.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
 ];
 
 /* ---- 官方种子帖: 新论坛先有内容可看可回,全部标注宝库官方,不冒充学校与学生 ---- */
@@ -1661,7 +1689,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -3297,8 +3325,12 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
       const q = clean(url.searchParams.get('q'), 60).toLowerCase();
       const cat = clean(url.searchParams.get('cat'), 20);
       const sort = clean(url.searchParams.get('sort'), 10) || 'hot';
-      let rows = (await forumAllRows()).filter(r => r.type === 'forum_resource' && r.approved);
-      let all = RESOURCE_SEED.concat(rows);
+      const allRows = await forumAllRows();
+      let rows = allRows.filter(r => r.type === 'forum_resource' && r.approved);
+      const statMap = {}; allRows.filter(r => r.type === 'forum_resource_stat')
+        .forEach(r => { statMap[r.resource_id] = new Set(r.downloaded_by || []); });
+      let all = RESOURCE_SEED.map(r => Object.assign({}, r, { downloads: (statMap[r.resource_id] || new Set()).size }))
+        .concat(rows.map(r => Object.assign({}, r, { downloads: new Set(r.downloaded_by || []).size })));
       if (cat) all = all.filter(r => r.cat === cat);
       if (q) all = all.filter(r => (r.title+' '+r.subject+' '+r.desc+' '+r.school+' '+r.nickname).toLowerCase().includes(q));
       all.sort((a,b) => sort === 'new' ? String(b.createdAt).localeCompare(String(a.createdAt))
@@ -3359,11 +3391,12 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
             idn.resource_unlocks.push(rid);
           }
         }
+        let seedDlCount=null;
         if (seed && !own) { const stId='stat_'+rid;
           let st=rows.find(x=>x.type==='forum_resource_stat'&&x.resource_id===rid);
           if(!st){ st={review_id:stId,order_id:stId,type:'forum_resource_stat',resource_id:rid,downloaded_by:[],approved:false,createdAt:now()}; }
           st.downloaded_by=st.downloaded_by||[];
-          if(!st.downloaded_by.includes(idn.verify_id)){ st.downloaded_by.push(idn.verify_id); await saveReview(st); } }
+          if(!st.downloaded_by.includes(idn.verify_id)){ st.downloaded_by.push(idn.verify_id); await saveReview(st); } seedDlCount=st.downloaded_by.length; }
         if (!seed && !own) { r.downloaded_by = r.downloaded_by || [];
           if (!r.downloaded_by.includes(idn.verify_id)) { r.downloaded_by.push(idn.verify_id);
             r.downloads = (r.downloads||0) + 1; await saveReview(r);
@@ -3376,7 +3409,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
                 author.invite_bonus = (author.invite_bonus || 0) + (charged ? share : 0);
                 await saveReview(author); } } } }
         await saveReview(idn);
-        return send(req, res, 200, { ok:true, link:r.link, charged, trial_free:trialFree, trial:trialInfo(idn), downloads:r.downloads||0 });
+        return send(req, res, 200, { ok:true, link:r.link, charged, trial_free:trialFree, trial:trialInfo(idn), downloads:seedDlCount!==null?seedDlCount:new Set(r.downloaded_by||[]).size });
       });
     }
     if (req.method === 'GET' && path === '/api/forum/learn') {
