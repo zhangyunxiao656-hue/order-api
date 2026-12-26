@@ -55,6 +55,8 @@ const REQUIRE_EMAIL_CODE = process.env.REQUIRE_EMAIL_CODE === '1';
 const MAX_FILE = 3 * 1024 * 1024;
 
 const mem = { users: new Map(), sessions: new Map(), orders: new Map(), files: new Map(), reviews: [] };
+const payEvents = []; // recent alipay-notify attempts, newest first, cap 100, no secrets
+function recordPayEvent(e){ payEvents.unshift(Object.assign({at:new Date().toISOString()},e)); if(payEvents.length>100)payEvents.length=100; }
 let seq = 1;
 const hits = new Map();
 const loginFails = new Map(); // email -> [timestamps], 10 fails/10min locks
@@ -443,6 +445,7 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, { ok: true, status: 'ok', service: 'order-api',
         db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
         mail: mailConfigured(), mail_provider: mailProvider() || null, pay_notify: Boolean(NOTIFY_SECRET),
+        pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
         features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
@@ -453,35 +456,49 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, { ok: true, reviews: rows.map(r => ({ rating: r.rating, text: r.text,
         service_type: r.service_type, at: r.createdAt })) });
     }
+    if (req.method === 'GET' && (path === '/api/admin/pay-events' || path === '/api/pay/events')) {
+      const okAuth = isAdmin(req) || (NOTIFY_SECRET && safeEq(req.headers['x-notify-secret'] || '', NOTIFY_SECRET));
+      if (!okAuth) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+      return send(req, res, 200, { ok: true, count: payEvents.length, events: payEvents.slice(0, limit) });
+    }
     if (req.method === 'POST' && (path === '/api/pay/alipay-notify' || path === '/api/pay/notify')) {
-      if (rateLimited(req, 60)) return send(req, res, 429, { ok: false, detail: 'too frequent' });
-      if (!NOTIFY_SECRET) return send(req, res, 503, { ok: false, detail: 'pay notify not configured' });
-      if (!safeEq(req.headers['x-notify-secret'] || '', NOTIFY_SECRET))
-        return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (rateLimited(req, 60)) { recordPayEvent({channel:'alipay',result:'rate_limited',status:429}); return send(req, res, 429, { ok: false, detail: 'too frequent' }); }
+      if (!NOTIFY_SECRET) { recordPayEvent({channel:'alipay',result:'not_configured',status:503}); return send(req, res, 503, { ok: false, detail: 'pay notify not configured' }); }
+      if (!safeEq(req.headers['x-notify-secret'] || '', NOTIFY_SECRET)) {
+        recordPayEvent({channel:'alipay',result:'bad_secret',status:403});
+        return send(req, res, 403, { ok: false, detail: 'forbidden' }); }
       return readBody(req, 65536, async input => {
-        if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
+        if (!input) { recordPayEvent({channel:'alipay',result:'invalid_json',status:400}); return send(req, res, 400, { ok: false, detail: 'invalid json' }); }
         const channel = path.endsWith('alipay-notify') ? 'alipay' : clean(input.channel, 20) || 'alipay';
         const pkg = clean(input.package, 100);
-        if (channel === 'alipay' && pkg && pkg !== 'com.eg.android.AlipayGphone')
-          return send(req, res, 422, { ok: false, matched: false, detail: 'package mismatch' });
+        const baseEv = { channel, package: pkg, title: clean(input.title,200), text: clean(input.text,500),
+          notification_id: clean(input.notification_id || input.dedupe_key,200) || null, posted_at: clean(input.posted_at,50) || null };
+        if (channel === 'alipay' && pkg && pkg !== 'com.eg.android.AlipayGphone') {
+          recordPayEvent(Object.assign({}, baseEv, {result:'package_mismatch',status:422,matched:false,amount:parseAmount(input)}));
+          return send(req, res, 422, { ok: false, matched: false, detail: 'package mismatch' }); }
         const amount = parseAmount(input);
-        if (!(amount > 0)) return send(req, res, 422, { ok: false, matched: false, detail: 'amount not found' });
+        if (!(amount > 0)) { recordPayEvent(Object.assign({}, baseEv, {result:'amount_not_found',status:422,matched:false,amount:null})); return send(req, res, 422, { ok: false, matched: false, detail: 'amount not found' }); }
         const notifyId = clean(input.notification_id || input.dedupe_key, 200) ||
           sha(channel + '|' + amount + '|' + clean(input.title,200) + '|' + clean(input.text,500) + '|' + clean(input.posted_at,50));
         const all = await listOrders();
         const dup = all.find(o => o.notify_id === notifyId && o.key_hash);
-        if (dup) return send(req, res, 200, { ok: true, matched: true, dedup: true,
-          order_id: dup.order_id, status: dup.status, key_issued: true });
+        if (dup) { recordPayEvent(Object.assign({}, baseEv, {result:'dedup',status:200,matched:true,amount,order_id:dup.order_id}));
+          return send(req, res, 200, { ok: true, matched: true, dedup: true,
+          order_id: dup.order_id, status: dup.status, key_issued: true }); }
         const t = Date.now();
         const cands = all.filter(o => o.status === 'quoted' && o.pay_amount &&
           Math.abs(o.pay_amount - amount) < 0.001 &&
           (!o.pay_expires_at || new Date(o.pay_expires_at).getTime() > t));
-        if (!cands.length) return send(req, res, 202, { ok: true, matched: false, amount,
-          detail: 'no quoted order with exact amount' });
-        if (cands.length > 1) return send(req, res, 409, { ok: false, matched: false, amount,
-          detail: 'ambiguous amount', candidates: cands.map(o => o.order_id) });
+        if (!cands.length) { recordPayEvent(Object.assign({}, baseEv, {result:'unmatched',status:202,matched:false,amount}));
+          return send(req, res, 202, { ok: true, matched: false, amount,
+          detail: 'no quoted order with exact amount' }); }
+        if (cands.length > 1) { recordPayEvent(Object.assign({}, baseEv, {result:'ambiguous',status:409,matched:false,amount,candidates:cands.map(o=>o.order_id)}));
+          return send(req, res, 409, { ok: false, matched: false, amount,
+          detail: 'ambiguous amount', candidates: cands.map(o => o.order_id) }); }
         const o = cands[0];
         await issueKey(o, amount, channel, notifyId);
+        recordPayEvent(Object.assign({}, baseEv, {result:'matched',status:200,matched:true,amount,order_id:o.order_id,key_issued:true}));
         return send(req, res, 200, { ok: true, matched: true, order_id: o.order_id,
           status: o.status, key_issued: true });
       });
