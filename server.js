@@ -18,6 +18,7 @@ const USE_SB = Boolean(SB_URL && SB_KEY);
 const ADMIN = process.env.ADMIN_TOKEN || '';
 const SIGN_SECRET = process.env.PAY_SIGN_SECRET || '';
 const WEBHOOK = process.env.NOTIFY_WEBHOOK_URL || '';
+const NOTIFY_SECRET = process.env.PAY_NOTIFY_SECRET || process.env.NOTIFY_SECRET || '';
 const MJ_KEY = process.env.MAILJET_API_KEY || '';
 const MAIL_PROVIDER = (process.env.MAIL_PROVIDER || '').toLowerCase();
 const AHA_KEY = process.env.AHASEND_API_KEY || '';
@@ -67,7 +68,7 @@ function cors(req, res) {
     res.setHeader('Access-Control-Allow-Origin', o);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Admin-Token,Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Admin-Token,Authorization,X-Notify-Secret');
     res.setHeader('Access-Control-Max-Age', '86400');
   }
 }
@@ -406,6 +407,26 @@ function paySig(o) {
   return crypto.createHmac('sha256', SIGN_SECRET)
     .update([o.order_id, o.pay_amount, o.tail, o.pay_expires_at].join('|')).digest('hex').slice(0, 32);
 }
+function keyCipherKey(){return crypto.createHash('sha256').update(SIGN_SECRET||ADMIN||NOTIFY_SECRET||'baoku-local').digest();}
+function encryptKey(key){const iv=crypto.randomBytes(12);const c=crypto.createCipheriv('aes-256-gcm',keyCipherKey(),iv);
+  const enc=Buffer.concat([c.update(key,'utf8'),c.final()]);return [iv.toString('base64'),c.getAuthTag().toString('base64'),enc.toString('base64')].join('.');}
+function decryptKey(v){try{const a=String(v||'').split('.');if(a.length!==3)return null;
+  const d=crypto.createDecipheriv('aes-256-gcm',keyCipherKey(),Buffer.from(a[0],'base64'));
+  d.setAuthTag(Buffer.from(a[1],'base64'));return Buffer.concat([d.update(Buffer.from(a[2],'base64')),d.final()]).toString('utf8');}catch(e){return null;}}
+async function issueKey(o,amount,channel,notifyId){
+  const raw=crypto.randomBytes(8).toString('hex').toUpperCase();
+  const key='KEY-'+raw.slice(0,4)+'-'+raw.slice(4,8)+'-'+raw.slice(8,12)+'-'+raw.slice(12,16);
+  o.key_hash=sha(key);o.key_enc=encryptKey(key);o.key_used=false;
+  o.paid_channel=channel;o.paid_amount=amount;o.paid_at=now();
+  if(notifyId)o.notify_id=notifyId;
+  o.status=o.pay_stage==='balance'?'balance_paid':'deposit_paid';
+  event(o,'paid',channel+' 到账 '+amount);await saveOrder(o);notify('order_paid',o);return key;}
+function parseAmount(input){
+  if(input.amount!=null&&Number(input.amount)>0)return Math.round(Number(input.amount)*100)/100;
+  const text=[input.title,input.text,input.content].filter(Boolean).join(' ');
+  const m=text.match(/(?:收款|到账|收入|收到)[^0-9]{0,12}([0-9]+(?:\.[0-9]{1,2})?)\s*元/)||
+          text.match(/([0-9]+(?:\.[0-9]{1,2})?)\s*元/);
+  return m?Math.round(Number(m[1])*100)/100:null;}
 async function canAccess(req, o, contact) {
   if (isAdmin(req)) return true;
   const email = await authUser(req);
@@ -421,8 +442,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (path === '/health' || path === '/api/health')) {
       return send(req, res, 200, { ok: true, status: 'ok', service: 'order-api',
         db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
-        mail: mailConfigured(), mail_provider: mailProvider() || null,
-        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin'], time: now() });
+        mail: mailConfigured(), mail_provider: mailProvider() || null, pay_notify: Boolean(NOTIFY_SECRET),
+        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -431,6 +452,39 @@ const server = http.createServer(async (req, res) => {
       const rows = await listReviews(true);
       return send(req, res, 200, { ok: true, reviews: rows.map(r => ({ rating: r.rating, text: r.text,
         service_type: r.service_type, at: r.createdAt })) });
+    }
+    if (req.method === 'POST' && (path === '/api/pay/alipay-notify' || path === '/api/pay/notify')) {
+      if (rateLimited(req, 60)) return send(req, res, 429, { ok: false, detail: 'too frequent' });
+      if (!NOTIFY_SECRET) return send(req, res, 503, { ok: false, detail: 'pay notify not configured' });
+      if (!safeEq(req.headers['x-notify-secret'] || '', NOTIFY_SECRET))
+        return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      return readBody(req, 65536, async input => {
+        if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
+        const channel = path.endsWith('alipay-notify') ? 'alipay' : clean(input.channel, 20) || 'alipay';
+        const pkg = clean(input.package, 100);
+        if (channel === 'alipay' && pkg && pkg !== 'com.eg.android.AlipayGphone')
+          return send(req, res, 422, { ok: false, matched: false, detail: 'package mismatch' });
+        const amount = parseAmount(input);
+        if (!(amount > 0)) return send(req, res, 422, { ok: false, matched: false, detail: 'amount not found' });
+        const notifyId = clean(input.notification_id || input.dedupe_key, 200) ||
+          sha(channel + '|' + amount + '|' + clean(input.title,200) + '|' + clean(input.text,500) + '|' + clean(input.posted_at,50));
+        const all = await listOrders();
+        const dup = all.find(o => o.notify_id === notifyId && o.key_hash);
+        if (dup) return send(req, res, 200, { ok: true, matched: true, dedup: true,
+          order_id: dup.order_id, status: dup.status, key_issued: true });
+        const t = Date.now();
+        const cands = all.filter(o => o.status === 'quoted' && o.pay_amount &&
+          Math.abs(o.pay_amount - amount) < 0.001 &&
+          (!o.pay_expires_at || new Date(o.pay_expires_at).getTime() > t));
+        if (!cands.length) return send(req, res, 202, { ok: true, matched: false, amount,
+          detail: 'no quoted order with exact amount' });
+        if (cands.length > 1) return send(req, res, 409, { ok: false, matched: false, amount,
+          detail: 'ambiguous amount', candidates: cands.map(o => o.order_id) });
+        const o = cands[0];
+        await issueKey(o, amount, channel, notifyId);
+        return send(req, res, 200, { ok: true, matched: true, order_id: o.order_id,
+          status: o.status, key_issued: true });
+      });
     }
     if (req.method === 'POST' && path === '/api/pay/verify') {
       if (rateLimited(req, 30)) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
@@ -664,7 +718,9 @@ const server = http.createServer(async (req, res) => {
           return send(req, res, 200, { ok: true, order_id: o.order_id, status: o.status,
             status_label: LABELS[o.status] || o.status });
         const files = await listFiles(id);
-        return send(req, res, 200, { ok: true, order: publicOrder(o, isAdmin(req)),
+        const ord = publicOrder(o, isAdmin(req));
+        if (o.key_enc && !o.key_used) ord.delivery_key = decryptKey(o.key_enc);
+        return send(req, res, 200, { ok: true, order: ord,
           files: files.map(f => ({ file_id: f.file_id, name: f.name, kind: f.kind, size: f.size, at: f.createdAt })) });
       }
       if (req.method === 'POST' && action === 'quote') {
@@ -694,14 +750,7 @@ const server = http.createServer(async (req, res) => {
           if (!o.pay_amount || Math.abs(amount - o.pay_amount) >= 0.001)
             return send(req, res, 422, { ok: false, detail: '到账金额与应付分毫不差才发密钥，应付 ' + o.pay_amount });
           if (o.key_hash) return send(req, res, 409, { ok: false, detail: '密钥已发过，不重复发' });
-          const raw = crypto.randomBytes(8).toString('hex').toUpperCase();
-          const key = 'KEY-' + raw.slice(0, 4) + '-' + raw.slice(4, 8) + '-' + raw.slice(8, 12) + '-' + raw.slice(12, 16);
-          o.key_hash = sha(key); o.key_used = false;
-          o.paid_channel = clean(input.channel, 20) || 'wechat';
-          o.paid_amount = amount; o.paid_at = now();
-          o.status = o.pay_stage === 'balance' ? 'balance_paid' : 'deposit_paid';
-          event(o, 'paid', o.paid_channel + ' 到账 ' + amount);
-          await saveOrder(o); notify('order_paid', o);
+          const key = await issueKey(o, amount, clean(input.channel, 20) || 'wechat', null);
           return send(req, res, 200, { ok: true, key, order: publicOrder(o, false) });
         });
       }
