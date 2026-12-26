@@ -754,6 +754,50 @@ function forumLevel(rows, authorId) {
     breakdown: bd };
 }
 
+
+/* ---- 排行榜: 用户榜 + 资料下载榜 (防刷: 按日封顶/分类封顶/去重下载/官方访客不入榜) ---- */
+function lbDay(t){ const d=Date.parse(t||''); return isNaN(d)?'':new Date(d+8*3600000).toISOString().slice(0,10); }
+function lbDailyCounted(items, perDay){ const by={}; for(const r of items){ const d=lbDay(r.createdAt)||'x'; by[d]=(by[d]||0)+1; }
+  return Object.values(by).reduce((n,c)=>n+Math.min(c,perDay),0); }
+function leaderboardData(rows, meId){
+  const postAuthor={}; rows.forEach(p=>{ if(p.type==='forum_post') postAuthor[p.post_id]=p.author_id; });
+  const users=rows.filter(r=>r.type==='forum_verify'&&r.status==='approved'
+    && identityOf(r)!=='official' && identityOf(r)!=='visitor'
+    && r.nickname && r.nickname!=='宝库官方' && r.school);
+  const ranked=users.map(u=>{
+    const mine=rows.filter(r=>r.author_id===u.verify_id);
+    const posts=mine.filter(r=>r.type==='forum_post'&&r.approved&&!r.anonymous&&r.scope!=='lan');
+    const replies=mine.filter(r=>r.type==='forum_reply'&&r.approved&&postAuthor[r.post_id]!==u.verify_id);
+    const resources=mine.filter(r=>r.type==='forum_resource'&&r.approved);
+    const lv=forumLevel(rows,u.verify_id), bd=lv.breakdown||{};
+    const resScore=Math.min(200, resources.reduce((n,r)=>n+10+Math.min(50,new Set(r.downloaded_by||[]).size*2),0));
+    const score=Math.min(bd.checkin||0,60)+Math.min(bd.learn||0,36)+Math.min(bd.invite||0,200)
+      +Math.min(lbDailyCounted(posts,3)*5,150)+Math.min(lbDailyCounted(replies,10)*2,120)
+      +resScore+Math.min(bd.likes||0,90)+Math.min(bd.essence||0,60)+Math.min(bd.best||0,75);
+    return { nickname:u.nickname, school:u.school, badge:identityBadge(u),
+      points:lv.points, level:lv.level, level_title:lv.title,
+      posts:posts.length, replies:replies.length, resources:resources.length,
+      score, _id:u.verify_id, _at:u.createdAt||'' };
+  }).sort((a,b)=>b.score-a.score||b.points-a.points||b.posts-a.posts||String(a._at).localeCompare(String(b._at)));
+  const meIdx=meId?ranked.findIndex(x=>x._id===meId):-1;
+  const userTop=ranked.slice(0,20).map((x,i)=>{ const {_id,_at,...pub}=x; return Object.assign({rank:i+1},pub); });
+  const stats={}; rows.filter(r=>r.type==='forum_resource_stat').forEach(r=>{ stats[r.resource_id]=new Set(r.downloaded_by||[]); });
+  const allRes=RESOURCE_SEED.concat(rows.filter(r=>r.type==='forum_resource'&&r.approved));
+  const downloads=allRes.map(r=>{
+    const uniq=new Set([...(r.downloaded_by||[]),...((stats[r.resource_id]||new Set()))]);
+    if(r.author_id) uniq.delete(r.author_id);
+    const dl=Math.max(r.downloads||0, uniq.size);
+    return { resource_id:r.resource_id, title:r.title, cat:r.cat, subject:r.subject||'',
+      nickname:r.nickname, school:r.school, downloads:dl, unique_downloads:uniq.size,
+      likes:(r.liked_by||[]).filter(x=>x!==r.author_id).length, cost:r.cost||0, seed:Boolean(r.seed) };
+  }).sort((a,b)=>b.downloads-a.downloads||b.likes-a.likes||String(a.title).localeCompare(String(b.title)))
+    .slice(0,20).map((x,i)=>Object.assign({rank:i+1},x));
+  return { users:userTop, downloads,
+    me: meIdx>=0?{rank:meIdx+1,total:ranked.length,score:ranked[meIdx].score,points:ranked[meIdx].points}:null,
+    total_users:ranked.length,
+    rule:'用户榜按防刷分排:发帖每天最多计3帖、回复每天最多计10条,签到/学习/邀请/点赞/精华/最佳/资料各有封顶;资料榜按去重下载人数排,自己下载不算。官方与访客不入榜。' };
+}
+
 /* ---- 资料库/学习库/勋章/积分折扣: 粘性 ---- */
 const LEARN_SEED = [
   {id:'learn-resume',cat:'求职',title:'简历成品长什么样',desc:'看一份能直接投的简历结构,照着改自己的。',url:'/samples',minutes:5},
@@ -1599,7 +1643,7 @@ const server = http.createServer(async (req, res) => {
       const rl = (limit, bucket) => rateLimited(req, limit, bucket);
       const tooFast = () => send(req, res, 429, { ok: false, detail: '太频繁，请稍后再试' });
       if (path.startsWith('/api/')) {
-        if (req.method === 'GET' && /^\/api\/forum\/(posts|users|groups|schools|school-profiles|resources|learn|top10|levels|activities|activity|verify\/schools)$/.test(path) && rl(300, 'read-list')) return tooFast();
+        if (req.method === 'GET' && /^\/api\/forum\/(posts|users|groups|schools|school-profiles|resources|learn|top10|leaderboards|levels|activities|activity|verify\/schools)$/.test(path) && rl(300, 'read-list')) return tooFast();
         if (req.method === 'GET' && /^\/api\/forum\/posts\/[^/]+$/.test(path) && rl(300, 'read-post')) return tooFast();
         if (req.method === 'GET' && /^\/api\/(forum\/(me|wallet|notices|dm|bookmarks|invite|trial|verify\/status|stickers)|auth\/me)$/.test(path) && rl(180, 'read-me')) return tooFast();
         if (req.method === 'GET' && /^\/api\/forum\/(dm|groups)\/[^/]+/.test(path) && rl(180, 'read-msg')) return tooFast();
@@ -1617,7 +1661,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -2644,6 +2688,13 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, { ok: true, date: today,
         posts: posts.map(x => Object.assign(forumPublic(x.r, x.rc, true), { top_score: x.score })) });
     }
+
+    if (req.method === 'GET' && path === '/api/forum/leaderboards') {
+      const rows = await forumAllRows();
+      const me = await forumIdentity(req, {});
+      return send(req, res, 200, Object.assign({ ok: true },
+        leaderboardData(rows, me && me.status === 'approved' ? me.verify_id : null)));
+    }
     if (req.method === 'GET' && path === '/api/forum/activity') {
       const rows = await forumAllRows();
       const users = rows.filter(r => r.type === 'forum_verify' && r.status === 'approved');
@@ -3308,6 +3359,11 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
             idn.resource_unlocks.push(rid);
           }
         }
+        if (seed && !own) { const stId='stat_'+rid;
+          let st=rows.find(x=>x.type==='forum_resource_stat'&&x.resource_id===rid);
+          if(!st){ st={review_id:stId,order_id:stId,type:'forum_resource_stat',resource_id:rid,downloaded_by:[],approved:false,createdAt:now()}; }
+          st.downloaded_by=st.downloaded_by||[];
+          if(!st.downloaded_by.includes(idn.verify_id)){ st.downloaded_by.push(idn.verify_id); await saveReview(st); } }
         if (!seed && !own) { r.downloaded_by = r.downloaded_by || [];
           if (!r.downloaded_by.includes(idn.verify_id)) { r.downloaded_by.push(idn.verify_id);
             r.downloads = (r.downloads||0) + 1; await saveReview(r);
