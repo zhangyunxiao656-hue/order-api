@@ -73,9 +73,15 @@ const MAIL_COOLDOWN_MS = Number(process.env.MAIL_CODE_COOLDOWN_MS || 30000); // 
 const MAX_FILE = 3 * 1024 * 1024;
 
 const mem = { users: new Map(), sessions: new Map(), orders: new Map(), files: new Map(), reviews: [] };
-const payEvents = []; // recent alipay-notify attempts, newest first, cap 100, no secrets
+const payEvents = [];
+let reviewsCache = { at: 0, rows: null }; // recent alipay-notify attempts, newest first, cap 100, no secrets
 function recordPayEvent(e){ payEvents.unshift(Object.assign({at:new Date().toISOString()},e)); if(payEvents.length>100)payEvents.length=100; }
 let seq = 1;
+setInterval(() => { const t = Date.now();
+  for (const [k, v] of hits) { const a = v.filter(x => t - x < 60000); if (a.length) hits.set(k, a); else hits.delete(k); }
+  for (const [k, v] of loginFails) { const a = v.filter(x => t - x < 600000); if (a.length) loginFails.set(k, a); else loginFails.delete(k); }
+  for (const [k, v] of mailCodes) if (v.exp < t - 86400000) mailCodes.delete(k);
+}, 300000).unref();
 const hits = new Map();
 const loginFails = new Map(); // email -> [timestamps], 10 fails/10min locks
 const LABELS = { pending_clarify: '待问清要求', quoted: '待付款', deposit_paid: '已付定金', in_progress: '制作中',
@@ -95,36 +101,61 @@ function cors(req, res) {
 function send(req, res, status, body) {
   cors(req, res);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
+    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+    'X-Permitted-Cross-Domain-Policies': 'none', 'Cross-Origin-Opener-Policy': 'same-origin' });
   res.end(JSON.stringify(body));
 }
 function clean(v, max) { return String(v == null ? '' : v).trim().slice(0, max); }
 function now() { return new Date().toISOString(); }
 function sha(s) { return crypto.createHash('sha256').update(String(s)).digest('hex'); }
 function safeEq(a, b) {
-  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
-  return x.length === y.length && crypto.timingSafeEqual(x, y);
+  const x = crypto.createHash('sha256').update(String(a)).digest();
+  const y = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(x, y);
 }
+function validIp(v) { return net.isIP(String(v || '').replace(/^::ffff:/, '')) > 0; }
 function rateLimited(req, limit, bucket) {
-  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(x=>x.trim()).filter(Boolean);
-  const ip = (bucket || 'general') + '|' + (xff.length ? xff[xff.length-1] : (req.socket.remoteAddress || ''));
+  const ip = (bucket || 'general') + '|' + clientIp(req);
   const t = Date.now();
   const arr = (hits.get(ip) || []).filter(x => t - x < 60000);
   arr.push(t); hits.set(ip, arr);
-  if (hits.size > 5000) hits.clear();
+  if (hits.size > 20000) { // bounded memory: evict oldest buckets, never reset all limits
+    let n = hits.size - 15000;
+    for (const k of hits.keys()) { if (n-- <= 0) break; hits.delete(k); }
+  }
   return arr.length > (limit || 60);
 }
+/* wrong-secret brute force guard (admin token / pay notify secret):
+   correct secret is never throttled; wrong guesses from one IP are capped. */
+const secretFails = new Map();
+function secretBruteBlocked(req, kind) {
+  const key = kind + '|' + clientIp(req), t = Date.now();
+  const arr = (secretFails.get(key) || []).filter(x => t - x < 600000);
+  secretFails.set(key, arr);
+  return arr.length >= 20;
+}
+function secretFailNote(req, kind) {
+  const key = kind + '|' + clientIp(req), t = Date.now();
+  const arr = (secretFails.get(key) || []).filter(x => t - x < 600000);
+  arr.push(t); secretFails.set(key, arr);
+  if (secretFails.size > 10000) { let n = secretFails.size - 8000;
+    for (const k of secretFails.keys()) { if (n-- <= 0) break; secretFails.delete(k); } }
+}
 function readBody(req, res, limit, cb) {
-  let d = '', over = false;
+  let d = '', over = false, bytes = 0;
   req.setEncoding('utf8');
+  req.setTimeout(20000, () => { if (!over) { over = true; req.destroy(); } });
   const run = v => { try { const r = cb(v);
     if (r && r.catch) r.catch(e => { console.error('api error', e && e.message);
       if (res && !res.headersSent) send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' }); });
   } catch (e) { console.error('api error', e && e.message);
     if (res && !res.headersSent) send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' }); } };
-  req.on('data', c => { d += c; if (d.length > limit && !over) { over = true; run('__too_large__'); req.destroy(); } });
+  req.on('data', c => { bytes += Buffer.byteLength(c); if (bytes > limit && !over) { over = true; run('__too_large__'); req.destroy(); return; } d += c; });
   req.on('error', () => { if (!over) { over = true; run(null); } });
-  req.on('end', () => { if (over) return; try { run(d ? JSON.parse(d) : {}); } catch (e) { run(null); } });
+  req.on('end', () => { if (over) return; try { const v = d ? JSON.parse(d) : {};
+    run(v && typeof v === 'object' && !Array.isArray(v) ? v : null); } catch (e) { run(null); } });
 }
 /* Serialize money-path mutations (order dedup/quote/paid/notify/redeem) so two
    concurrent callbacks cannot both match/issue on the same quoted order. */
@@ -162,6 +193,8 @@ async function sbSelect(table, query) {
 
 /* ---- users / sessions ---- */
 function hashPass(p, salt) { return crypto.scryptSync(p, salt, 64).toString('hex'); }
+function hashPassAsync(p, salt) { return new Promise((resolve, reject) =>
+  crypto.scrypt(p, salt, 64, (e, k) => e ? reject(e) : resolve(k.toString('hex')))); }
 async function getUser(email) {
   if (!USE_SB) return mem.users.get(email) || null;
   const rows = await sbSelect('shop_users', 'email=eq.' + encodeURIComponent(email) + '&select=email,salt,password_hash,phone');
@@ -212,6 +245,12 @@ function isAdmin(req) { return Boolean(ADMIN) && safeEq(req.headers['x-admin-tok
 async function dropAllSessions(email) {
   if (!USE_SB) { for (const [k, v] of mem.sessions) if (v.email === email) mem.sessions.delete(k); return; }
   await sb('shop_sessions?email=eq.' + encodeURIComponent(email), { method: 'DELETE' }).catch(() => {});
+}
+async function dropOtherSessions(req, email) {
+  const keep = sha(String(req.headers.authorization || '').replace(/^Bearer\s+/, ''));
+  if (!USE_SB) { for (const [k, v] of mem.sessions) if (v.email === email && k !== keep) mem.sessions.delete(k); return; }
+  await sb('shop_sessions?email=eq.' + encodeURIComponent(email) + '&token_hash=neq.' + keep,
+    { method: 'DELETE' }).catch(() => {});
 }
 
 /* ---- email verification codes (Mailjet; 审核通过+配 MAILJET_API_KEY/SECRET 后真发) ----
@@ -504,13 +543,17 @@ async function getFile(fid) {
   return rows[0] ? rows[0].data : null;
 }
 async function saveReview(r) {
+  reviewsCache = { at: 0, rows: null };
   if (!USE_SB) { const i=mem.reviews.findIndex(x=>x.review_id===r.review_id); if(i>=0)mem.reviews[i]=r; else mem.reviews.push(r); return; }
   await sbUpsert('shop_reviews', { review_id: r.review_id, order_id: r.order_id, approved: r.approved, data: r }, 'review_id');
 }
 async function listReviews(approvedOnly) {
   if (!USE_SB) return mem.reviews.filter(r => !approvedOnly || r.approved);
+  if (!approvedOnly && reviewsCache.rows && Date.now() - reviewsCache.at < 2000) return reviewsCache.rows;
   const rows = await sbSelect('shop_reviews', 'select=data' + (approvedOnly ? '&approved=eq.true' : '') + '&limit=1000');
-  return rows.map(r => r.data);
+  const out = rows.map(r => r.data);
+  if (!approvedOnly) reviewsCache = { at: Date.now(), rows: out };
+  return out;
 }
 function publicOrder(o, full) {
   const out = { order_id: o.order_id, status: o.status, status_label: LABELS[o.status] || o.status,
@@ -542,7 +585,15 @@ async function issueKey(o,amount,channel,notifyId){
   o.paid_channel=channel;o.paid_amount=amount;o.paid_at=now();
   if(notifyId)o.notify_id=notifyId;
   o.status=o.pay_stage==='balance'?'balance_paid':'deposit_paid';
-  event(o,'paid',channel+' 到账 '+amount);await saveOrder(o);notify('order_paid',o);return key;}
+  event(o,'paid',channel+' 到账 '+amount);await saveOrder(o);notify('order_paid',o);
+  try{ if(o.invite_code && typeof earnEntry==='function'){
+    const rows=await forumAllRows();
+    const amb=rows.find(r=>r.type==='forum_verify'&&r.ambassador&&r.invite_code===o.invite_code&&r.status==='approved');
+    if(amb && !(amb.earnings||[]).some(e=>e.order_id===o.order_id)){
+      const pts=Math.round(amount*100*EARN_RULES.ambassador_order_rate);
+      if(pts>0){earnEntry(amb,'ambassador_order',pts,'被邀同学下单到账'+amount+'元,大使8%折积分(交付确认后可用)','pending',o.order_id);
+        await saveReview(amb);} } } }catch(e){}
+  return key;}
 function parseAmount(input){
   if(!input||typeof input!=='object')return null;
   if(input.amount!=null&&input.amount!==''){const a=Number(input.amount);
@@ -566,8 +617,20 @@ async function canAccess(req, o, contact) {
    局域判定：同一校园网出口 IP 网段（IPv4 /24、IPv6 前4组）哈希成 lan_key，
    只存哈希、永不回传 IP 本身。同校同网用户自动落同一局域版块。 */
 function clientIp(req) {
+  // Behind Railway's proxy the LAST XFF entry is the address the proxy saw;
+  // earlier entries are client-supplied and spoofable. Validate shape too.
   const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(x => x.trim()).filter(Boolean);
-  return (xff.length ? xff[xff.length - 1] : (req.socket.remoteAddress || '')).replace(/^::ffff:/, '');
+  const cand = (xff.length ? xff[xff.length - 1] : (req.socket.remoteAddress || '')).replace(/^::ffff:/, '');
+  return net.isIP(cand) ? cand : 'invalid-ip';
+}
+function isPrivateIp(ip) {
+  const v = String(ip || '').toLowerCase();
+  if (net.isIPv4(v)) { const p = v.split('.').map(Number);
+    return p[0] === 10 || p[0] === 127 || p[0] === 0 || (p[0] === 192 && p[1] === 168) ||
+      (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 169 && p[1] === 254) ||
+      (p[0] === 100 && p[1] >= 64 && p[1] <= 127) || p[0] >= 224; }
+  return v === '::1' || v.startsWith('fe8') || v.startsWith('fe9') || v.startsWith('fea') ||
+    v.startsWith('feb') || v.startsWith('fc') || v.startsWith('fd') || v === '::';
 }
 function lanKey(req) {
   const ip = clientIp(req);
@@ -581,12 +644,15 @@ function forumBad(text) { return FORUM_BANNED.some(w => text.includes(w)) || (te
 const FORUM_STICKERS = { laugh:'😂', cry:'😭', love:'😍', cool:'😎', think:'🤔', ok:'👌',
   good:'👍', clap:'👏', fire:'🔥', heart:'❤️', doge:'🐶', cat:'🐱', party:'🎉', study:'📚',
   coffee:'☕', sleep:'😴', wow:'😮', angry:'😡', shy:'🥺', salute:'🫡' };
-function forumPublic(r, replyCount) {
+function forumPublic(r, replyCount, slim) {
   return { post_id: r.post_id || r.review_id, review_id: r.review_id, scope: r.scope, title: r.title || '', text: r.text || '',
     nickname: r.anonymous ? '匿名同学' : r.nickname, school: r.school, category: r.category || '交流', anonymous: Boolean(r.anonymous),
     author_id: r.anonymous ? null : (r.author_id || null), verified: Boolean(r.verified),
-    sticker: r.sticker && FORUM_STICKERS[r.sticker] ? r.sticker : null, sticker_img: r.sticker_img || null,
-    voice_data: r.voice_data || null, voice_dur: r.voice_dur || null,
+    identity_type: r.identity_type || 'student_undergrad',
+    badge: r.anonymous ? '匿名' : (r.badge || null), ad: Boolean(r.ad),
+    sticker: r.sticker && FORUM_STICKERS[r.sticker] ? r.sticker : null,
+    sticker_img: slim ? null : (r.sticker_img || null), has_sticker_img: Boolean(r.sticker_img),
+    voice_data: slim ? null : (r.voice_data || null), has_voice: Boolean(r.voice_data), voice_dur: r.voice_dur || null,
     best_reply_id: r.best_reply_id || null,
     poll: r.poll ? { options: r.poll.options.map(o => ({ text: o.text, votes: (o.voters || []).length })),
       total: r.poll.options.reduce((n, o) => n + (o.voters || []).length, 0) } : null,
@@ -621,7 +687,8 @@ function forumLevel(rows, authorId) {
   const bd = { checkin:0, learn:0, invite:0, posts:0, replies:0, resources:0, likes:0, essence:0, best:0 };
   if (!authorId) return { points:0, level:1, title:FORUM_LEVELS[0][2], privileges:FORUM_LEVELS[0][3],
     progress:0, next:{ level:2, title:FORUM_LEVELS[1][2], need:FORUM_LEVELS[1][0], points_to_next:FORUM_LEVELS[1][0] }, breakdown:bd };
-  const bestIds = new Set(rows.filter(p => p.type === 'forum_post' && p.best_reply_id).map(p => p.best_reply_id));
+  const bestIds = new Set(rows.filter(p => p.type === 'forum_post' && p.best_reply_id && p.author_id !== authorId).map(p => p.best_reply_id));
+  const postAuthor = {}; rows.forEach(p => { if (p.type === 'forum_post') postAuthor[p.post_id] = p.author_id; });
   for (const r of rows) {
     if (r.type === 'forum_verify' && r.verify_id === authorId) {
       bd.checkin += (r.checkins || []).length * 2;
@@ -630,9 +697,9 @@ function forumLevel(rows, authorId) {
     }
     if (r.author_id !== authorId) continue;
     if (r.type === 'forum_post') bd.posts += 5;
-    if (r.type === 'forum_reply') bd.replies += 2;
+    if (r.type === 'forum_reply' && postAuthor[r.post_id] !== authorId) bd.replies += 2;
     if (r.type === 'forum_resource' && r.approved) bd.resources += 10 + Math.min(50, (r.downloads || 0) * 2);
-    bd.likes += (r.liked_by || []).length * 3;
+    bd.likes += (r.liked_by || []).filter(x => x !== authorId).length * 3;
     if (r.essence) bd.essence += 20;
     if (r.type === 'forum_reply' && bestIds.has(r.review_id)) bd.best += 15;
   }
@@ -669,6 +736,10 @@ const RESOURCE_SEED = [
 
 /* ---- 官方种子帖: 新论坛先有内容可看可回,全部标注宝库官方,不冒充学校与学生 ---- */
 const POST_SEED = [
+  {post_id:'seed-ambassador',category:'活动',pinned:true,essence:true,tags:['校园大使','荣誉招募'],
+   title:'招募校园大使:帮助同学,点亮校内论坛',
+   text:'宝库招募每所学校的校园大使。\n\n大使做什么:邀请同校同学认证入驻、发校内帖、补资料、答疑、组织活动。\n\n大使荣誉:专属徽章、勋章与邀请链接;邀请同学、补资料、答疑都能攒积分(100分抵1元,下单直接减),积分明细在个人中心可查。\n\n规则说清:自邀、刷号、同设备多账号不计积分;积分在被邀同学认证并活跃后发放。\n\n申请:完成学生/教师认证后,在论坛大使专区提交理由与社团班级资源,人工审核。',
+   createdAt:'2026-12-26T08:00:00.000Z'},
   {post_id:'seed-free-week',category:'活动',pinned:true,essence:true,tags:['新人免费','邀请好友'],
    title:'新用户免费一星期,邀请好友再续7天',
    text:'活动启动:新用户完成学校认证,自动免费使用7天——资料库里要积分解锁的资料,这7天全部免费下;另外送5元新人券,下单报价时填券码直接减5元(30天内有效)。\n\n邀请好友一起:在「我的」里复制邀请链接或邀请码发给同学,对方认证后填你的邀请码——你免费期再+7天、+20积分,对方+10积分,同校双方再各+10分,邀满3/5/10人还有阶梯奖励。邀得越多,免费期越长。\n\n免费期剩几天、到哪天,在「我的」积分卡里能看到。先认证,把免费周领了再说。',
@@ -679,7 +750,7 @@ const POST_SEED = [
    createdAt:'2026-12-26T06:00:00.000Z'},
   {post_id:'seed-verify',category:'求助',pinned:true,essence:true,tags:['学校认证','新手'],
    title:'学校认证怎么过?三种办法一次说清',
-   text:'随便填学校名是发不了帖的,必须证明你真是这个学校的。\n\n办法一:在校园网里打开认证页,系统识别到学校后一键确认。\n办法二:填校园邮箱(.edu.cn 等结尾)收验证码,学校名按邮箱域名自动填,不用自己写。\n办法三:没有校园邮箱,填学校全称和学号提交人工审核,通过后自动挂校名。\n\n认证只做一次,之后发帖、建群、私聊、分享资料都能用。卡在哪一步,回帖说清,我们帮你看。',
+   text:'随便填学校名是发不了帖的,必须证明你真是这个学校的。\n\n办法一:在校园网里打开认证页,系统识别到学校后一键确认。\n办法二:填校园邮箱(.edu.cn 等结尾)收验证码,学校名按邮箱域名自动填,不用自己写。\n办法三:没有校园邮箱、没连校园网也不卡死——填学校全称和学号,再传一张凭证图(学生证/校园卡/录取通知书/在读证明/学籍或教务截图任一,身份证号和人脸可打码)提交人工审核,审核中只能浏览,通过后自动挂校名、全开并领免费周,凭证图审核后自动删除只留哈希。\n\n认证只做一次,之后发帖、建群、私聊、分享资料都能用。卡在哪一步,回帖说清,我们帮你看。',
    createdAt:'2026-12-26T05:50:00.000Z'},
   {post_id:'seed-points',category:'活动',pinned:false,essence:false,tags:['签到','积分','邀请'],
    title:'签到攒积分,100分抵1元,邀请同校翻倍',
@@ -751,7 +822,7 @@ function grantTrialDays(idn, days) {
 }
 function grantWelcomeCoupon(idn) {
   if (idn.trial_coupon_code) return null;
-  const code = 'BK-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+  const code = 'BK-' + crypto.randomBytes(6).toString('hex').toUpperCase();
   idn.coupons = idn.coupons || [];
   const coupon = { code, yuan: TRIAL_COUPON_YUAN, used: false, createdAt: now(),
     expires_at: new Date(Date.now() + 30 * 86400000).toISOString(), source: 'new_user_free_week' };
@@ -760,6 +831,7 @@ function grantWelcomeCoupon(idn) {
 }
 async function ensureTrial(idn) {
   if (!idn || idn.status !== 'approved' || idn.trial_granted) return false;
+  if (typeof identityPerm === 'function' && !identityPerm(idn, 'freeWeek')) return false;
   grantTrialDays(idn, TRIAL_DAYS); grantWelcomeCoupon(idn);
   idn.trial_granted = true;
   await saveReview(idn);
@@ -889,6 +961,34 @@ const EDU_DOMAIN_SCHOOL = {
   'shnu.edu.cn':'上海师范大学','usst.edu.cn':'上海理工大学','njust.edu.cn':'南京理工大学','nuaa.edu.cn':'南京航空航天大学',
   'cau.edu.cn':'中国农业大学','zuel.edu.cn':'中南财经政法大学','whut.edu.cn':'武汉理工大学','ccnu.edu.cn':'华中师范大学'
 };
+Object.assign(EDU_DOMAIN_SCHOOL, {
+  'buaa.edu.cn':'北京航空航天大学','bit.edu.cn':'北京理工大学','ruc.edu.cn':'中国人民大学',
+  'bnu.edu.cn':'北京师范大学','uestc.edu.cn':'电子科技大学','dlut.edu.cn':'大连理工大学',
+  'neu.edu.cn':'东北大学','sdu.edu.cn':'山东大学','xmu.edu.cn':'厦门大学','scut.edu.cn':'华南理工大学',
+  'cqu.edu.cn':'重庆大学','suda.edu.cn':'苏州大学','jiangnan.edu.cn':'江南大学','cumt.edu.cn':'中国矿业大学',
+  'zjut.edu.cn':'浙江工业大学','wzu.edu.cn':'温州大学','hqu.edu.cn':'华侨大学','jxnu.edu.cn':'江西师范大学',
+  'qdu.edu.cn':'青岛大学','wust.edu.cn':'武汉科技大学','xtu.edu.cn':'湘潭大学','gdufs.edu.cn':'广东外语外贸大学',
+  'cqnu.edu.cn':'重庆师范大学','njau.edu.cn':'南京农业大学','nefu.edu.cn':'东北林业大学','ysu.edu.cn':'燕山大学',
+  'henau.edu.cn':'河南农业大学','ahnu.edu.cn':'安徽师范大学','lnu.edu.cn':'辽宁大学','ccut.edu.cn':'长春工业大学',
+  'hlju.edu.cn':'黑龙江大学','shmtu.edu.cn':'上海海事大学','ecnu.edu.cn':'华东师范大学','shisu.edu.cn':'上海外国语大学',
+  'cpu.edu.cn':'中国药科大学','nuaa.edu.cn':'南京航空航天大学','njfu.edu.cn':'南京林业大学','jsu.edu.cn':'江苏大学',
+  'yzu.edu.cn':'扬州大学','ntu.edu.cn':'南通大学','ujs.edu.cn':'江苏大学','hdu.edu.cn':'杭州电子科技大学',
+  'zjnu.edu.cn':'浙江师范大学','nbu.edu.cn':'宁波大学','fjut.edu.cn':'福建理工大学','fjnu.edu.cn':'福建师范大学',
+  'jxu.edu.cn':'嘉兴大学','sdust.edu.cn':'山东科技大学','sdnu.edu.cn':'山东师范大学','lcu.edu.cn':'聊城大学',
+  'zzuli.edu.cn':'郑州轻工业大学','haust.edu.cn':'河南科技大学','hpu.edu.cn':'河南理工大学','whpu.edu.cn':'武汉轻工大学',
+  'hubu.edu.cn':'湖北大学','ctgu.edu.cn':'三峡大学','yangtzeu.edu.cn':'长江大学','hunnu.edu.cn':'湖南师范大学',
+  'csust.edu.cn':'长沙理工大学','gzu.edu.cn':'广州大学','gdut.edu.cn':'广东工业大学','stu.edu.cn':'汕头大学',
+  'gxnu.edu.cn':'广西师范大学','glut.edu.cn':'桂林理工大学','hainanu.edu.cn':'海南大学','swufe.edu.cn':'西南财经大学',
+  'swjtu.edu.cn':'西南交通大学','uestc.edu.cn':'电子科技大学','cdut.edu.cn':'成都理工大学','swpu.edu.cn':'西南石油大学',
+  'xaut.edu.cn':'西安理工大学','snnu.edu.cn':'陕西师范大学','nwu.edu.cn':'西北大学','lzu.edu.cn':'兰州大学',
+  'xju.edu.cn':'新疆大学','imu.edu.cn':'内蒙古大学','qhu.edu.cn':'青海大学','nxu.edu.cn':'宁夏大学'
+});
+const SCHOOL_CITY = {};
+SCHOOL_PROFILES.forEach(p => { SCHOOL_CITY[p.school] = p.city; });
+Object.assign(SCHOOL_CITY, { '北京航空航天大学':'北京','北京理工大学':'北京','中国人民大学':'北京',
+  '北京师范大学':'北京','电子科技大学':'成都','大连理工大学':'大连','东北大学':'沈阳','山东大学':'济南',
+  '厦门大学':'厦门','华南理工大学':'广州','重庆大学':'重庆','东南大学':'南京','中国科学技术大学':'合肥',
+  '天津大学':'天津','南开大学':'天津','西北工业大学':'西安','吉林大学':'长春','湖南大学':'长沙','中南大学':'长沙' });
 function schoolFromEmail(email) {
   const dom = String(email || '').toLowerCase().split('@')[1] || '';
   if (EDU_DOMAIN_SCHOOL[dom]) return EDU_DOMAIN_SCHOOL[dom];
@@ -974,7 +1074,7 @@ async function probeNetwork(req) {
   if (injected) {
     try { const j = JSON.parse(injected); org = clean(j.org, 120); asn = clean(j.asn, 20);
       city = clean(j.city, 40); ptr = clean(j.ptr, 120); country = clean(j.country, 40); } catch (e) {}
-  } else if (ip && !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|::1$)/.test(ip)) {
+  } else if (ip && net.isIP(ip) && !isPrivateIp(ip)) {
     // 三个数据源并行, 任一回来有机构名就用, 不再单点超时整张识别失败
     const [a, b, c] = await Promise.all([
       fetchJson('https://ipwho.is/' + encodeURIComponent(ip), 2500),
@@ -1036,20 +1136,32 @@ async function probeNetwork(req) {
       : '没识别到也没关系：自己填学校全称，再用校园邮箱验码或学生证审核就行' };
   // 识别为空多半是数据源超时, 只缓存60秒不锁死1小时
   probeCache.set(ip, { at: Date.now(), ttl: (org || asn) ? 3600000 : 60000, v });
+  if (probeCache.size > 5000) { let n = probeCache.size - 4000;
+    for (const k of probeCache.keys()) { if (n-- <= 0) break; probeCache.delete(k); } }
   return v;
 }
 async function forumIdentity(req, input) {
   const token = clean(req.headers['x-forum-token'] || (input && input.verify_token), 200);
   if (!token) return null;
   const rows = await forumAllRows();
-  return rows.find(r => r.type === 'forum_verify' && r.token_hash && safeEq(sha(token), r.token_hash)) || null;
+  const idn = rows.find(r => r.type === 'forum_verify' && r.token_hash && safeEq(sha(token), r.token_hash)) || null;
+  if (!idn) return null;
+  const exp = idn.token_expires_at ? Date.parse(idn.token_expires_at)
+    : (Date.parse(idn.createdAt || '') || 0) + 180 * 86400000;
+  return exp > Date.now() ? idn : null;
+}
+function reservedNickname(nick) {
+  return PROFILE_RESERVED.some(w => String(nick || '').toLowerCase().includes(w.toLowerCase()));
 }
 async function requireVerified(req, res, input) {
   const idn = await forumIdentity(req, input);
   if (!idn) { send(req, res, 401, { ok: false, need_verify: true,
     detail: '先完成学校认证才能发帖：校园邮箱验证码自动通过，或学生证人工审核' }); return null; }
+  if (idn.status === 'approved' && idn.verify_expires_at && Date.parse(idn.verify_expires_at) < Date.now()) {
+    send(req, res, 403, { ok: false, need_verify: true, verify_status: 'expired',
+      detail: '认证已到期，请重新认证或申请转校友身份' }); return null; }
   if (idn.status !== 'approved') { send(req, res, 403, { ok: false, need_verify: true, verify_status: idn.status,
-    detail: idn.status === 'pending' ? '学校认证审核中，通过后才能发帖挂校名' : '学校认证未通过，请重新提交' }); return null; }
+    detail: idn.status === 'pending' ? '待核验：凭证人工审核中，只能浏览，通过后才能发帖/建群/私聊/分享资料' : idn.status === 'frozen' ? '认证冻结复核中，权限已关闭' : '学校认证未通过，请补材料重新提交' }); return null; }
   return idn;
 }
 function forumMsgFields(input, maxText) {
@@ -1097,12 +1209,293 @@ async function forumMentions(text, from, postId) {
   for (const u of rows.filter(r => r.type === 'forum_verify' && r.status === 'approved' && names.includes(r.nickname)))
     await forumNotice(u.verify_id, from, 'mention', postId, text);
 }
+/* ---- 凭证人工审核 + 多方核验单 ----
+   凭证类型多选其一上传图片; 服务端验类型/魔数/大小, 只给管理员看,
+   审核通过或拒绝后自动删除图片本体, 只留哈希/类型/尾号/结论。
+   同一图片哈希跨账号复用拒绝; 同校担保只作参考, 永不单独自动通过。 */
+const PROOF_TYPES = ['学生证', '校园卡', '录取通知书', '在读证明', '学籍证明截图', '教务或一卡通截图', '图书馆证', '教职工工牌', '在职证明', '毕业证', '学位证', '营业执照'];
+function parseProofImage(v) {
+  const m = String(v || '').match(/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
+  if (!m || m[2].length % 4 !== 0 || m[2].length > 700000) return null;
+  let buf; try { buf = Buffer.from(m[2], 'base64'); } catch (e) { return null; }
+  if (buf.length < 100 || buf.length > 550000) return null;
+  const magic = m[1] === 'png' ? buf.slice(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))
+    : m[1] === 'jpeg' ? (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)
+    : (buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP');
+  if (!magic) return null;
+  return { mime: 'image/' + m[1], bytes: buf.length,
+    hash: crypto.createHash('sha256').update(buf).digest('hex') };
+}
+function cardNoSane(card) {
+  if (!/^[A-Za-z0-9-]{6,24}$/.test(card)) return '学号格式不对（6到24位字母数字）';
+  if (/^(\d)\1+$/.test(card)) return '学号不合理，请填真实学号';
+  const y = Number(card.slice(0, 4)), cur = new Date().getFullYear();
+  if (y >= 2010 && y <= 2099 && (y > cur + 1 || y < cur - 12))
+    return '学号里的入学年份不合理，请核对学号';
+  return null;
+}
+/* 多方核验单: 每方结论 一致/冲突/无信号 + 权重。
+   强信号(已知邮箱域名100/校园网具体学校90/同域名已认证90)才可自动通过;
+   弱信号(自填10/学号30/担保20/凭证待人工70)永不单独自动通过, 一律转人工。 */
+function verifySheet(r, rows) {
+  rows = rows || [];
+  const sig = k => (r.cross_signals || []).find(x => x.k === k);
+  const parties = [];
+  const add = (party, conclusion, weight, detail) => parties.push({ party, conclusion, weight, detail });
+  const claimed = r.claimed_school || (sig('claimed') && sig('claimed').school) || r.school;
+  add('自填学校', claimed === r.school ? '一致' : '冲突', 10,
+    '自填「' + (claimed || '未填') + '」，认证学校「' + r.school + '」' +
+    (claimed === r.school ? '' : '（已按强信号强制纠正）'));
+  if (r.edu_domain) {
+    const known = sig('edu_email_domain');
+    add('校园邮箱域名', known ? '一致' : '无信号', known ? 100 : 60,
+      '域名 ' + r.edu_domain + (known ? ' 已映射到「' + known.school + '」，验证码已验' :
+        ' 是教育域名但未收录映射，验证码已验，学校靠自填+交叉信号'));
+  } else add('校园邮箱域名', '无信号', 0, '未用校园邮箱（学校可能没有校园邮箱，走凭证审核）');
+  const net = sig('campus_network');
+  if (net) add('校园网ASN/PTR', net.school === r.school ? '一致' : '冲突', 90,
+    '校园网识别「' + net.school + '」' + (r.net_asn ? '，ASN ' + r.net_asn : '') +
+    (r.net_org ? '，机构 ' + r.net_org : '') + (r.net_ptr ? '，PTR ' + r.net_ptr : ''));
+  else if (r.net_asn || r.net_org) add('校园网ASN/PTR', '无信号', 0,
+    '出口未识别到具体学校' + (r.net_asn ? '，ASN ' + r.net_asn : '') + (r.net_org ? '，机构 ' + r.net_org : ''));
+  else add('校园网ASN/PTR', '无信号', 0, '未连校园网或未识别（不卡死，走邮箱/凭证）');
+  const peers = r.edu_domain ? rows.filter(x => x.type === 'forum_verify' && x.status === 'approved' &&
+    x.edu_domain === r.edu_domain && x.verify_id !== r.verify_id) : [];
+  if (peers.length) add('同域名已认证', peers[0].school === r.school ? '一致' : '冲突', 90,
+    '同域名已有 ' + peers.length + ' 人认证为「' + peers[0].school + '」');
+  else add('同域名已认证', '无信号', 0, '同域名暂无已认证用户');
+  if (r.proof_type) add('凭证图', r.status === 'approved' ? '一致' : r.status === 'rejected' ? '冲突' : '无信号', 70,
+    r.proof_type + '，学号尾' + (r.card_last4 || '----') + '，图哈希 ' + String(r.proof_hash || '').slice(0, 12) +
+    (r.proof_image ? '，待管理员看图核对学校/学号尾号' : '，图片本体已删除只留哈希'));
+  else add('凭证图', '无信号', 0, r.method === 'student_card' ? '旧申请无凭证图，管理员重点核对' : '未走凭证通道');
+  if (r.card_last4) add('学号', '一致', 30, '学号尾' + r.card_last4 + '，格式与入学年份已机检，只存哈希');
+  else add('学号', '无信号', 0, '未填学号');
+  const imgReuse = r.proof_hash ? rows.filter(x => x.type === 'forum_verify' &&
+    x.proof_hash === r.proof_hash && x.verify_id !== r.verify_id) : [];
+  const cardReuse = r.card_no_hash ? rows.filter(x => x.type === 'forum_verify' &&
+    x.card_no_hash === r.card_no_hash && x.verify_id !== r.verify_id && x.school !== r.school) : [];
+  add('同图/同学号复用', (imgReuse.length || cardReuse.length) ? '冲突' : '一致', 0,
+    imgReuse.length ? '同一凭证图被其他申请用过' : cardReuse.length ? '同一学号按其他学校申请过' : '无复用记录');
+  if (r.sponsor_id) add('同校担保', r.sponsor_school === r.school ? '一致' : '冲突', 20,
+    '担保人 ' + (r.sponsor_nickname || '') + '（' + (r.sponsor_school || '') + '），只作人工参考不自动通过');
+  else add('同校担保', '无信号', 0, '无担保（可选，不影响审核）');
+  const myPosts = rows.filter(x => x.type === 'forum_post' && x.author_id === r.verify_id);
+  const reports = rows.filter(x => x.type === 'forum_report' &&
+    myPosts.some(p => p.post_id === x.post_id));
+  add('举报/行为异常', reports.length ? '冲突' : '一致', 0,
+    reports.length ? '名下帖子被举报 ' + reports.length + ' 次' : '无举报记录');
+  const idType = identityOf(r);
+  add('身份类型', IDENTITY[idType].adminOnly && r.method !== 'admin_grant' ? '冲突' : '一致', 0,
+    IDENTITY[idType].label + '，徽章「' + identityBadge(r) + '」' +
+    (r.identity_pending ? '，申请变更为「' + (IDENTITY[r.identity_pending] || {}).label + '」待审核' : ''));
+  if (r.ocr_school_match != null || r.ocr_tail_match != null)
+    add('凭证图OCR', (r.ocr_school_match && r.ocr_tail_match) ? '一致' : '冲突', 40,
+      'OCR 学校名' + (r.ocr_school_match ? '对上' : '没对上') + '，学号尾号' + (r.ocr_tail_match ? '对上' : '没对上') + '（只存结论）');
+  else if (r.proof_type) add('凭证图OCR', '无信号', 0, 'OCR 不可用或未提取，走人工核对清单');
+  const simImg = r.proof_phash ? rows.filter(x => x.type === 'forum_verify' && x.verify_id !== r.verify_id &&
+    x.proof_phash && hammingHex(x.proof_phash, r.proof_phash) <= 6 && x.card_no_hash !== r.card_no_hash) : [];
+  if (r.proof_phash) add('图片感知相似', simImg.length ? '冲突' : '一致', 0,
+    simImg.length ? '与 ' + simImg.length + ' 张他人凭证图高度相似（感知哈希）' : '感知哈希无相似复用');
+  const sponsors = r.sponsors || (r.sponsor_id ? [{ id: r.sponsor_id, nickname: r.sponsor_nickname, school: r.sponsor_school, level: 1 }] : []);
+  if (sponsors.length > 1) add('同校多人担保', '一致', Math.min(40, sponsors.reduce((n, x) => n + 8 + Math.min(7, (x.level || 1) - 1), 0)),
+    sponsors.length + ' 位同校担保，等级加权，只作人工参考');
+  const schoolCity = SCHOOL_CITY[r.school];
+  if (r.net_city && schoolCity) add('IP城市粗一致', r.net_city.includes(schoolCity) || schoolCity.includes(r.net_city) ? '一致' : '无信号', 10,
+    '出口城市 ' + r.net_city + '，学校城市 ' + schoolCity + '（粗粒度，出差旅行不扣分）');
+  const hist = r.net_history || [];
+  if (hist.length) { const okDays = hist.filter(h => h.school_match).length;
+    add('多次校园网一致性', okDays ? '一致' : '无信号', Math.min(30, okDays * 10),
+      '历史 ' + hist.length + ' 天信号，其中 ' + okDays + ' 天校园网与学校一致'); }
+  if (r.email_kind) add('注册邮箱类型', r.email_kind === 'edu' ? '一致' : '无信号', r.email_kind === 'edu' ? 20 : 0,
+    '邮箱类型 ' + r.email_kind);
+  const devReuse = r.device_hash ? rows.filter(x => x.type === 'forum_verify' && x.verify_id !== r.verify_id &&
+    x.device_hash === r.device_hash) : [];
+  if (r.device_hash) add('设备/账号复用', devReuse.some(x => x.school !== r.school) ? '冲突' : devReuse.length ? '无信号' : '一致', 0,
+    devReuse.length ? '同一设备哈希关联 ' + devReuse.length + ' 个其他认证' : '设备哈希无复用（只存哈希）');
+  const officialDom = Object.keys(EDU_DOMAIN_SCHOOL).find(d => EDU_DOMAIN_SCHOOL[d] === r.school);
+  add('学校官网域名对照', officialDom ? '一致' : '无信号', officialDom ? 15 : 0,
+    officialDom ? '官网/邮箱域名库有 ' + officialDom + ' ↔ ' + r.school : '域名库暂未收录该校');
+  const spot = parseInt(sha('spot|' + r.verify_id + '|' + new Date().toISOString().slice(0, 7)).slice(0, 4), 16) % 20 === 0;
+  add('抽查/到期复验', r.verify_expires_at && Date.parse(r.verify_expires_at) < Date.now() ? '冲突' : '一致', 0,
+    (spot ? '本月随机抽查命中，管理员可复验；' : '本月未抽中；') +
+    (r.verify_expires_at ? '认证到期 ' + r.verify_expires_at.slice(0, 10) : '无到期（校友/官方/访客）'));
+  const total = parties.reduce((n, p) => n + (p.conclusion === '一致' ? p.weight : p.conclusion === '冲突' ? -p.weight : 0), 0);
+  const hardConflict = parties.some(p => p.conclusion === '冲突' && p.weight >= 40);
+  const strong = parties.some(p => p.weight >= 90 && p.conclusion === '一致') ||
+    (r.method === 'edu_email' && r.edu_domain);
+  const conflicts = parties.filter(p => p.conclusion === '冲突').map(p => p.party);
+  return { parties, conflicts,
+    confidence: r.cross_confidence != null ? r.cross_confidence : null,
+    decision: r.status === 'approved' ? '已通过（全开+免费周）'
+      : r.status === 'pending' ? '转人工审核（待核验：只能浏览，不能发帖/建群/私聊/分享资料/领免费周）'
+      : r.status === 'frozen' ? '冻结复核（权限关闭，管理员复核后恢复或驳回）'
+      : '已拒绝（可补材料重提）',
+    total_score: total, hard_conflict: hardConflict,
+    auto_pass_basis: hardConflict ? '强冲突一票转人工/拒绝' : strong ? '强信号' : '弱信号永不自动通过，必须人工审核' };
+}
+/* ---- 身份类型体系 ----
+   每类自己的核验方式/徽章/权限/免费周; 冒充其他身份拒绝, 被举报可冻结复核。
+   官方/校园大使只能管理员授予, 自助申请一律拒绝。 */
+const IDENTITY = {
+  student_undergrad: { label:'本科生', badge:'学生', proof:['学生证','校园卡','在读证明','学籍证明截图','教务或一卡通截图','图书馆证'],
+    campusPost:true, campusRead:true, dm:true, group:true, resourceShare:true, resourceDownload:true, freeWeek:true, expiryDays:365 },
+  student_college: { label:'专科生', badge:'学生', proof:['学生证','校园卡','在读证明','学籍证明截图','教务或一卡通截图','图书馆证'],
+    campusPost:true, campusRead:true, dm:true, group:true, resourceShare:true, resourceDownload:true, freeWeek:true, expiryDays:365 },
+  student_master: { label:'研究生', badge:'研究生', proof:['学生证','校园卡','在读证明','学籍证明截图','教务或一卡通截图','图书馆证'],
+    campusPost:true, campusRead:true, dm:true, group:true, resourceShare:true, resourceDownload:true, freeWeek:true, expiryDays:365 },
+  student_phd: { label:'博士生', badge:'博士', proof:['学生证','校园卡','在读证明','学籍证明截图','教务或一卡通截图','图书馆证'],
+    campusPost:true, campusRead:true, dm:true, group:true, resourceShare:true, resourceDownload:true, freeWeek:true, expiryDays:365 },
+  freshman: { label:'准新生', badge:'准新生', proof:['录取通知书'],
+    campusPost:true, campusRead:true, dm:true, group:true, resourceShare:false, resourceDownload:true, freeWeek:true, expiryDays:180 },
+  teacher: { label:'教师', badge:'教师', proof:['教职工工牌','在职证明'],
+    campusPost:true, campusRead:true, dm:true, group:true, resourceShare:true, resourceDownload:true, freeWeek:true, expiryDays:365 },
+  staff: { label:'教职工', badge:'教职工', proof:['教职工工牌','在职证明'],
+    campusPost:true, campusRead:true, dm:true, group:true, resourceShare:true, resourceDownload:true, freeWeek:true, expiryDays:365 },
+  alumni: { label:'校友', badge:'校友', proof:['毕业证','学位证'],
+    campusPost:true, campusRead:true, dm:true, group:true, resourceShare:true, resourceDownload:true, freeWeek:false, expiryDays:0 },
+  parent: { label:'家长', badge:'家长', proof:['在读证明','录取通知书'],
+    campusPost:false, campusRead:true, dm:true, group:false, resourceShare:false, resourceDownload:true, freeWeek:false, expiryDays:365 },
+  highschool: { label:'高中/中职生', badge:'中学生', proof:['学生证','校园卡'],
+    campusPost:false, campusRead:false, dm:false, group:false, resourceShare:false, resourceDownload:true, freeWeek:false, expiryDays:365 },
+  visitor: { label:'社会访客', badge:'访客', proof:[],
+    campusPost:false, campusRead:false, dm:false, group:false, resourceShare:false, resourceDownload:false, freeWeek:false, expiryDays:0 },
+  merchant: { label:'商家/机构', badge:'商家', proof:['营业执照'],
+    campusPost:false, campusRead:false, dm:false, group:false, resourceShare:false, resourceDownload:false, freeWeek:false, expiryDays:365 },
+  ambassador: { label:'校园大使/版主', badge:'校园大使', proof:[], adminOnly:true,
+    campusPost:true, campusRead:true, dm:true, group:true, resourceShare:true, resourceDownload:true, freeWeek:true, expiryDays:365 },
+  official: { label:'官方', badge:'官方', proof:[], adminOnly:true,
+    campusPost:true, campusRead:true, dm:true, group:true, resourceShare:true, resourceDownload:true, freeWeek:false, expiryDays:0 }
+};
+function identityOf(r) { return IDENTITY[r && r.identity_type] ? r.identity_type : 'student_undergrad'; }
+function identityBadge(r) {
+  const t = identityOf(r), d = IDENTITY[t];
+  if (t === 'visitor') return '访客';
+  if (t === 'official') return '✓ 官方';
+  return '✓ ' + (r.school || '') + '·' + d.badge + (r.ambassador ? '·校园大使' : '');
+}
+function identityPerm(r, key) { return Boolean(IDENTITY[identityOf(r)][key]); }
+function hammingHex(a, b) {
+  if (!a || !b || a.length !== b.length) return 999;
+  let n = 0;
+  for (let i = 0; i < a.length; i++) { let x = parseInt(a[i], 16) ^ parseInt(b[i], 16);
+    while (x) { n += x & 1; x >>= 1; } }
+  return n;
+}
+/* OCR 可选通道: 本机/Railway 有 tesseract 或 OCR_CMD 时提取学校/学号尾号比对,
+   只存结论不存全文; 不可用则无信号走人工清单。 */
+async function ocrProof(imageData, school, cardLast4) {
+  const cmd = process.env.OCR_CMD || 'tesseract';
+  const m = String(imageData || '').match(/^data:image\/(png|jpeg|webp);base64,(.+)$/);
+  if (!m) return null;
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const { execFile } = require('child_process');
+  const tmp = path.join(os.tmpdir(), 'bk-ocr-' + crypto.randomBytes(6).toString('hex') + '.' + m[1]);
+  try {
+    fs.writeFileSync(tmp, Buffer.from(m[2], 'base64'), { mode: 0o600 });
+    const text = await new Promise(resolve => {
+      execFile(cmd, [tmp, 'stdout', '-l', 'chi_sim+eng'], { timeout: 8000, maxBuffer: 200000 },
+        (e, out) => resolve(e ? null : String(out || '')));
+    });
+    if (text == null) return null;
+    const flat = text.replace(/\s+/g, '');
+    const digits = flat.replace(/\D/g, '');
+    return { school_match: Boolean(school && flat.includes(school.replace(/大学$/, ''))),
+      tail_match: Boolean(cardLast4 && digits.includes(cardLast4)) };
+  } catch (e) { return null; } finally { try { fs.unlinkSync(tmp); } catch (e) {} }
+}
+/* ---- 学生赚钱收益账本 ----
+   来源: 大使邀请归因/资料下载分成/最佳回复答疑/活动组织。
+   状态: pending待确认 -> available可提现 -> paid已提现(现金提现待拍板, 接口只记账)。
+   防刷: 自邀/同设备/未活跃不计, 延迟到被邀人认证+活跃后发放, 冻结不发。 */
+const EARN_RULES = {
+  ambassador_invite_points: Number(process.env.EARN_AMB_INVITE_POINTS || 30),   // 大使每邀1位认证+活跃同学 +30积分(直接邀请, 无多级)
+  resource_download_points: 2,   // 资料被下载作者+2/次(已有积分规则, 账本同步记)
+  resource_unlock_share: Number(process.env.EARN_RESOURCE_SHARE || 0.7), // 资料解锁分享者70%
+  ambassador_order_rate: Number(process.env.EARN_AMB_ORDER_RATE || 0.08), // 被邀人下单大使8%折积分
+  best_reply_points: 15          // 最佳回复+15(已有)
+};
+function earnEntry(idn, source, points, note, status, orderId) {
+  idn.earnings = idn.earnings || [];
+  const e = { id: 'EN-' + Date.now().toString(36).toUpperCase() +
+      crypto.randomBytes(3).toString('hex').toUpperCase(),
+    source, points, yuan: Math.round(points) / 100, note: clean(note, 120),
+    status: status || 'pending', order_id: orderId || null, at: now() };
+  idn.earnings.push(e); idn.earnings = idn.earnings.slice(-200);
+  return e;
+}
+function earningsSummary(idn) {
+  const list = idn.earnings || [];
+  const sum = st => list.filter(e => e.status === st).reduce((n, e) => n + e.points, 0);
+  return { pending_points: sum('pending'), available_points: sum('available'),
+    paid_points: sum('paid'), total_points: list.reduce((n, e) => n + e.points, 0),
+    entries: list.slice(-50).reverse(),
+    rule: '积分记录(100分=1元抵扣,兑换券下单直接减);只奖励直接邀请,自邀/刷号/同设备不计' };
+}
+async function settleAmbassadorRewards(idn, rows) {
+  if (!idn.ambassador || idn.status !== 'approved') return 0;
+  idn.ambassador_rewarded = idn.ambassador_rewarded || [];
+  let granted = 0;
+  for (const u of rows.filter(r => r.type === 'forum_verify' && r.invited_by === idn.verify_id &&
+      r.status === 'approved')) {
+    if (idn.ambassador_rewarded.includes(u.verify_id)) continue;
+    if (u.device_hash && idn.device_hash && u.device_hash === idn.device_hash) continue; // 同设备不计
+    const active = (u.checkins || []).length > 0 ||
+      rows.some(r => (r.type === 'forum_post' || r.type === 'forum_reply') && r.author_id === u.verify_id);
+    if (!active) continue; // 延迟到认证+活跃
+    idn.ambassador_rewarded.push(u.verify_id);
+    idn.invite_bonus = (idn.invite_bonus || 0) + EARN_RULES.ambassador_invite_points;
+    earnEntry(idn, 'ambassador_invite', EARN_RULES.ambassador_invite_points,
+      '邀请同学认证并活跃:' + u.nickname, 'available');
+    granted++;
+  }
+  if (granted) await saveReview(idn);
+  return granted;
+}
+function ambassadorStats(idn, rows) {
+  const invited = rows.filter(r => r.type === 'forum_verify' && r.invited_by === idn.verify_id);
+  const verified = invited.filter(r => r.status === 'approved' &&
+    !(r.device_hash && idn.device_hash && r.device_hash === idn.device_hash));
+  const active = verified.filter(u => (u.checkins || []).length > 0 ||
+    rows.some(r => r.type === 'forum_post' && r.author_id === u.verify_id));
+  const mine = rows.filter(r => r.author_id === idn.verify_id);
+  const tasks = [
+    { k:'invite_verified', label:'拉新认证同学', done: verified.length, target: 10 },
+    { k:'campus_posts', label:'发校内帖', done: mine.filter(r => r.type === 'forum_post' && r.scope === 'school').length, target: 10 },
+    { k:'resources', label:'补资料分享', done: mine.filter(r => r.type === 'forum_resource' && r.approved).length, target: 5 },
+    { k:'answers', label:'答疑回复', done: mine.filter(r => r.type === 'forum_reply').length, target: 20 },
+    { k:'activities', label:'活动组织帖', done: mine.filter(r => r.type === 'forum_post' && r.category === '活动').length, target: 3 }];
+  const n = verified.length;
+  const level = n >= 30 ? '金牌大使' : n >= 10 ? '银牌大使' : n >= 3 ? '铜牌大使' : '新晋大使';
+  return { invited: invited.length, verified: verified.length, active: active.length,
+    tasks, level, rewarded: (idn.ambassador_rewarded || []).length };
+}
+async function settleOrderEarnings(idn) {
+  const pend = (idn.earnings || []).filter(e => e.status === 'pending' && e.order_id);
+  if (!pend.length) return 0;
+  let n = 0;
+  for (const e of pend) {
+    const o = await getOrder(e.order_id).catch(() => null);
+    if (o && ['accepted','delivered','unlocked','balance_paid'].includes(o.status)) {
+      e.status = 'available'; e.confirmed_at = now();
+      idn.invite_bonus = (idn.invite_bonus || 0) + e.points; n++;
+    } else if (o && ['cancelled','refunded'].includes(o.status)) {
+      e.status = 'paid'; e.points = 0; e.note += '(订单取消/退款,作废)';
+    }
+  }
+  if (n) await saveReview(idn);
+  return n;
+}
 async function createVerification(fields) {
   const token = crypto.randomBytes(24).toString('hex');
   const vid = 'FV-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
   const r = Object.assign({ review_id: vid, verify_id: vid, order_id: vid, type: 'forum_verify',
-    token_hash: sha(token), rating: 0, approved: false, createdAt: now() }, fields);
-  if (r.status === 'approved' && !r.trial_granted) {
+    token_hash: sha(token), token_expires_at: new Date(Date.now() + 180 * 86400000).toISOString(),
+    rating: 0, approved: false, createdAt: now() }, fields);
+  if (!IDENTITY[r.identity_type]) r.identity_type = 'student_undergrad';
+  const expDays = IDENTITY[r.identity_type].expiryDays;
+  if (r.status === 'approved' && expDays && !r.verify_expires_at)
+    r.verify_expires_at = new Date(Date.now() + expDays * 86400000).toISOString();
+  if (r.status === 'approved' && !r.trial_granted && IDENTITY[r.identity_type].freeWeek) {
     grantTrialDays(r, TRIAL_DAYS); grantWelcomeCoupon(r); r.trial_granted = true;
   }
   await saveReview(r);
@@ -1114,18 +1507,39 @@ const server = http.createServer(async (req, res) => {
   const path = url.pathname;
   try {
     if (req.method === 'OPTIONS') { cors(req, res); res.writeHead(204); return res.end(); }
+    /* security-hardening-v2: wrong-secret brute force + scrape/abuse limits.
+       Limits are per-IP per-minute and generous for campus NAT sharing one exit. */
+    if (req.headers['x-admin-token'] && !isAdmin(req)) {
+      if (secretBruteBlocked(req, 'admin')) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
+      secretFailNote(req, 'admin');
+    }
+    if (req.headers['x-notify-secret'] && !(NOTIFY_SECRET && safeEq(req.headers['x-notify-secret'], NOTIFY_SECRET))) {
+      if (secretBruteBlocked(req, 'notify')) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请稍后再试' });
+      secretFailNote(req, 'notify');
+    }
+    {
+      const rl = (limit, bucket) => rateLimited(req, limit, bucket);
+      const tooFast = () => send(req, res, 429, { ok: false, detail: '太频繁，请稍后再试' });
+      if (path.startsWith('/api/')) {
+        if (req.method === 'GET' && /^\/api\/forum\/(posts|users|groups|schools|school-profiles|resources|learn|top10|levels|activities|activity|verify\/schools)$/.test(path) && rl(300, 'read-list')) return tooFast();
+        if (req.method === 'GET' && /^\/api\/forum\/posts\/[^/]+$/.test(path) && rl(300, 'read-post')) return tooFast();
+        if (req.method === 'GET' && /^\/api\/(forum\/(me|wallet|notices|dm|bookmarks|invite|trial|verify\/status|stickers)|auth\/me)$/.test(path) && rl(180, 'read-me')) return tooFast();
+        if (req.method === 'GET' && /^\/api\/forum\/(dm|groups)\/[^/]+/.test(path) && rl(180, 'read-msg')) return tooFast();
+        if (req.method === 'GET' && /^\/api\/orders\/[^/]+(\/files\/[^/]+)?$/.test(path) && rl(120, 'read-order')) return tooFast();
+        if (req.method === 'POST' && /^\/api\/forum\/(checkin|redeem|invite\/redeem)$/.test(path) && rl(20, 'points-write')) return tooFast();
+        if (req.method === 'POST' && /^\/api\/forum\/(follow-school|notices\/read|posts\/[^/]+\/(vote|best|status)|learn\/[^/]+\/done|groups\/[^/]+\/join|stickers\/[^/]+\/delete|resources\/[^/]+\/(download|like))$/.test(path) && rl(60, 'forum-write')) return tooFast();
+        if (req.method === 'POST' && path === '/api/auth/profile' && rl(30, 'profile')) return tooFast();
+        if (req.method === 'POST' && path === '/api/auth/change-password' && rl(10, 'change-pass')) return tooFast();
+        if (req.method === 'POST' && path === '/api/auth/logout' && rl(30, 'logout')) return tooFast();
+      }
+    }
     if (req.method === 'GET' && (path === '/health' || path === '/api/health')) {
       return send(req, res, 200, { ok: true, status: 'ok', service: 'order-api',
         db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
-        mail: mailConfigured(), mail_provider: mailProvider() || null, mail_providers: mailProviders(),
-        mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, mail_providers: mailProviders(),
-        mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, mail_providers: mailProviders(),
-        mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, mail_providers: mailProviders(),
-        mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, mail_providers: mailProviders(),
-        mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, mail_providers: mailProviders(),
+        mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -1247,7 +1661,7 @@ const server = http.createServer(async (req, res) => {
         const np = String(input.new_password || input.password || '');
         if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
           return send(req, res, 422, { ok: false, detail: '邮箱格式不对' });
-        if (np.length < 8) return send(req, res, 422, { ok: false, detail: '新密码至少8位' });
+        if (np.length < 8 || np.length > 128) return send(req, res, 422, { ok: false, detail: '新密码8到128位' });
         if (!await verifyCode(email, 'reset', input.code))
           return send(req, res, 401, { ok: false, detail: '验证码不对或已过期，请重新发送' });
         try {
@@ -1267,6 +1681,7 @@ const server = http.createServer(async (req, res) => {
       return readBody(req, res, 65536, async input => {
         if (!input) return send(req, res, 400, { ok: false, detail: 'invalid json' });
         const email = clean(input.email, 200).toLowerCase(), pass = String(input.password || '');
+        if (pass.length > 128) return send(req, res, 422, { ok: false, detail: '密码太长' });
         const phone = clean(input.phone, 30);
         if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || pass.length < 8)
           return send(req, res, 422, { ok: false, detail: '邮箱格式不对，或密码少于8位' });
@@ -1283,7 +1698,8 @@ const server = http.createServer(async (req, res) => {
             const lf = (loginFails.get(email) || []).filter(x => Date.now() - x < 600000);
             if (lf.length >= 10) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请10分钟后再试' });
             const u = await getUser(email);
-            if (!u || !safeEq(hashPass(pass, u.salt), u.hash)) {
+            const probeHash = await hashPassAsync(pass, u ? u.salt : 'baoku-dummy-salt-0000');
+            if (!u || !safeEq(probeHash, u.hash)) {
               lf.push(Date.now()); loginFails.set(email, lf);
               return send(req, res, 401, { ok: false, detail: '邮箱或密码不对哦' }); }
             loginFails.delete(email);
@@ -1316,12 +1732,13 @@ const server = http.createServer(async (req, res) => {
       if (!email) return send(req, res, 401, { ok: false, detail: '未登录' });
       return readBody(req, res, 65536, async input => {
         const u = await getUser(email);
-        if (!u || !safeEq(hashPass(String(input.old_password || ''), u.salt), u.hash))
+        if (!u || !safeEq(await hashPassAsync(String(input.old_password || ''), u.salt), u.hash))
           return send(req, res, 401, { ok: false, detail: '原密码不对' });
         const np = String(input.new_password || '');
-        if (np.length < 8) return send(req, res, 422, { ok: false, detail: '新密码至少8位' });
+        if (np.length < 8 || np.length > 128) return send(req, res, 422, { ok: false, detail: '新密码8到128位' });
         const salt = crypto.randomBytes(16).toString('hex');
         await updateUser(email, { salt, hash: hashPass(np, salt) });
+        await dropOtherSessions(req, email);
         return send(req, res, 200, { ok: true });
       });
     }
@@ -1380,6 +1797,7 @@ const server = http.createServer(async (req, res) => {
           delivery_format: clean(input.delivery_format, 50), tier: clean(input.tier, 100),
           school: clean(input.school, 200), requirements, contact, user_email: userEmail,
           deadline: clean(input.deadline, 50) || null, notes: clean(input.notes, 2000),
+          invite_code: clean(input.invite_code, 20).toUpperCase() || null,
           client_key: clientKey || null, status: 'pending_clarify', createdAt: now(), events: [] };
         event(o, 'created', '已提交，待问清要求');
         await saveOrder(o); notify('order_created', o);
@@ -1429,6 +1847,7 @@ const server = http.createServer(async (req, res) => {
       return readBody(req, res, 65536, async input => {
         const nickname = clean(input && input.nickname, 24);
         if (!nickname) return send(req, res, 422, { ok: false, detail: '请填昵称' });
+        if (reservedNickname(nickname)) return send(req, res, 422, { ok: false, detail: '昵称不能冒充官方，换一个吧' });
         const claimedQ = canonicalSchool(clean(input && input.school, 60));
         const p = await probeNetwork(req);
         if (claimedQ && p.suggested_school && claimedQ !== canonicalSchool(p.suggested_school))
@@ -1457,11 +1876,15 @@ const server = http.createServer(async (req, res) => {
       return readBody(req, res, 65536, async input => {
         if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
         const nickname = clean(input.nickname, 24);
+        const idTypeC = IDENTITY[input.identity_type] ? input.identity_type : 'student_undergrad';
+        if (IDENTITY[idTypeC].adminOnly || ['parent','highschool','visitor','merchant'].includes(idTypeC))
+          return send(req, res, 422, { ok: false, detail: IDENTITY[idTypeC].label + '不能用校园邮箱自助认证，请走凭证人工审核' });
         const email = clean(input.edu_email, 200).toLowerCase();
         const claimedS = canonicalSchool(clean(input.school, 60));
         const emailSchoolS = schoolFromEmail(email);
         const school = emailSchoolS || claimedS;
         if (!nickname) return send(req, res, 422, { ok: false, detail: '请填昵称' });
+        if (reservedNickname(nickname)) return send(req, res, 422, { ok: false, detail: '昵称不能冒充官方，换一个吧' });
         if (!validSchoolName(school)) return send(req, res, 422, { ok: false, detail: '请填学校全称，例如 XX大学 / XX中学' });
         if (!isEduEmail(email)) return send(req, res, 422, { ok: false,
           detail: '要用校园邮箱认证（.edu.cn / .edu / .ac.cn 结尾），普通邮箱不行；没有校园邮箱走学生证人工审核' });
@@ -1510,6 +1933,10 @@ const server = http.createServer(async (req, res) => {
       return readBody(req, res, 65536, async input => {
         if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
         const nickname = clean(input.nickname, 24);
+        const idTypeC = IDENTITY[input.identity_type] ? input.identity_type : 'student_undergrad';
+        if (IDENTITY[idTypeC].adminOnly || ['parent','highschool','visitor','merchant'].includes(idTypeC))
+          return send(req, res, 422, { ok: false, detail: IDENTITY[idTypeC].label + '不能用校园邮箱自助认证，请走凭证人工审核' });
+        if (reservedNickname(nickname)) return send(req, res, 422, { ok: false, detail: '昵称不能冒充官方，换一个吧' });
         const email = clean(input.edu_email, 200).toLowerCase();
         const claimedC = canonicalSchool(clean(input.school, 60));
         const emailSchoolC = schoolFromEmail(email);
@@ -1527,7 +1954,11 @@ const server = http.createServer(async (req, res) => {
           school: cross.school, cross_signals: cross.signals, detail: cross.reject });
         const school = cross.school;
         const { row, token } = await createVerification({ nickname, school, method: 'edu_email',
+          identity_type: idTypeC, email_kind: 'edu',
+          device_hash: /^[a-f0-9]{16,64}$/.test(clean(input.device_hash, 64)) ? clean(input.device_hash, 64) : null,
           edu_hash: sha(email), edu_masked: maskEmail(email), edu_domain: eduDomainOf(email),
+          net_org: probeC ? probeC.org : null, net_asn: probeC ? probeC.asn : null,
+          net_ptr: probeC ? probeC.ptr : null,
           cross_signals: cross.signals, cross_conflicts: cross.conflicts,
           cross_confidence: cross.confidence, claimed_school: claimedC || null,
           status: 'approved', approved: true, reviewedAt: now(), reviewer: 'auto-edu-email-cross' });
@@ -1541,14 +1972,29 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && path === '/api/forum/verify/apply') {
       if (rateLimited(req, 6, 'forum-verify-apply')) return send(req, res, 429, { ok: false, detail: '提交太频繁' });
-      return readBody(req, res, 65536, async input => {
+      return readBody(req, res, 900000, async input => {
         if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
         const nickname = clean(input.nickname, 24), school = canonicalSchool(clean(input.school, 60));
         const card = clean(input.card_no, 40).replace(/\s+/g, '');
         const note = clean(input.note, 300);
         if (!nickname) return send(req, res, 422, { ok: false, detail: '请填昵称' });
+        if (reservedNickname(nickname)) return send(req, res, 422, { ok: false, detail: '昵称不能冒充官方，换一个吧' });
         if (!validSchoolName(school)) return send(req, res, 422, { ok: false, detail: '请填学校全称，例如 XX大学 / XX中学' });
-        if (card.length < 6) return send(req, res, 422, { ok: false, detail: '请填学生证/学号（至少6位），只存哈希和尾4位供审核' });
+        const cardErr = cardNoSane(card);
+        if (cardErr) return send(req, res, 422, { ok: false, detail: cardErr });
+        const idTypeA = IDENTITY[input.identity_type] ? input.identity_type : 'student_undergrad';
+        if (IDENTITY[idTypeA].adminOnly)
+          return send(req, res, 422, { ok: false, detail: IDENTITY[idTypeA].label + '只能由管理员授予，不能自助申请' });
+        if (idTypeA === 'visitor')
+          return send(req, res, 422, { ok: false, detail: '访客不用审核，走访客入口直接进' });
+        const proofType = clean(input.proof_type, 20);
+        if (!IDENTITY[idTypeA].proof.includes(proofType))
+          return send(req, res, 422, { ok: false, detail: IDENTITY[idTypeA].label + '要用这些凭证：' + IDENTITY[idTypeA].proof.join('/') });
+        if (!PROOF_TYPES.includes(proofType))
+          return send(req, res, 422, { ok: false, detail: '选一种凭证：' + PROOF_TYPES.join('/') });
+        const proof = parseProofImage(input.proof_image);
+        if (!proof) return send(req, res, 422, { ok: false,
+          detail: '凭证图不对：传学生证/校园卡等照片或截图（png/jpg/webp，压缩后500KB内），身份证号和人脸可以打码' });
         const cardHash = sha(school + '|' + card);
         const cardNoHash = sha('cardno|' + card);
         const rows = await forumAllRows();
@@ -1558,6 +2004,24 @@ const server = http.createServer(async (req, res) => {
           && r.school !== school && r.status !== 'rejected');
         if (cardOther) return send(req, res, 409, { ok: false, cross_conflict: true,
           detail: '这个学号已经按「' + cardOther.school + '」提交过，不能再换成「' + school + '」。填错学校请联系客服处理。' });
+        const imgOther = rows.find(r => r.type === 'forum_verify' && r.proof_hash === proof.hash &&
+          (r.status !== 'rejected' || r.card_no_hash !== cardNoHash));
+        if (imgOther) return send(req, res, 409, { ok: false, cross_conflict: true,
+          detail: '这张凭证图已经被用过了，换一张你自己的凭证图再提交' });
+        const rejectedCount = rows.filter(r => r.type === 'forum_verify' &&
+          r.card_no_hash === cardNoHash && r.status === 'rejected').length;
+        if (rejectedCount >= 5) return send(req, res, 429, { ok: false,
+          detail: '这个学号被驳回多次，先联系客服核对再提交' });
+        let sponsor = null;
+        const sponsorIds = [...new Set([].concat(input.sponsor_ids || [], input.sponsor_id || [])
+          .map(x => clean(x, 60)).filter(Boolean))].slice(0, 5);
+        const sponsorId = sponsorIds[0] || '';
+        if (sponsorId) {
+          sponsor = rows.find(r => r.type === 'forum_verify' && r.verify_id === sponsorId && r.status === 'approved');
+          if (!sponsor) return send(req, res, 422, { ok: false, detail: '担保人不存在或未认证，担保是可选的，可以不填' });
+          if (sponsor.school !== school) return send(req, res, 422, { ok: false, cross_conflict: true,
+            detail: '担保人是「' + sponsor.school + '」的，和你填的学校对不上' });
+        }
         const probeA = await probeNetwork(req).catch(() => null);
         const netSchoolA = probeA && probeA.score >= 90 && probeA.suggested_school
           ? canonicalSchool(probeA.suggested_school) : null;
@@ -1565,39 +2029,86 @@ const server = http.createServer(async (req, res) => {
             .concat(netSchoolA ? [{ k: 'campus_network', school: netSchoolA, w: 90 }] : []),
           conflicts: netSchoolA && netSchoolA !== school ? ['claimed_vs_campus_network'] : [],
           confidence: netSchoolA === school ? 80 : netSchoolA ? 20 : 40 };
+        const sponsors = [];
+        for (const sid of sponsorIds) {
+          const sp = rows.find(r => r.type === 'forum_verify' && r.verify_id === sid && r.status === 'approved');
+          if (!sp || sp.school !== school) return send(req, res, 422, { ok: false, cross_conflict: true,
+            detail: '担保人里有人不存在、未认证或不是同校，担保可选，可以去掉再提交' });
+          sponsors.push({ id: sp.verify_id, nickname: sp.nickname, school: sp.school,
+            level: forumLevel(rows, sp.verify_id).level });
+        }
+        if (sponsors.length) { crossA.signals.push({ k: 'sponsor', school, w: Math.min(40, sponsors.length * 10) });
+          crossA.confidence = Math.min(85, crossA.confidence + Math.min(20, sponsors.length * 5)); }
+        const ocr = await ocrProof(input.proof_image, school, card.slice(-4));
         const { row, token } = await createVerification({ nickname, school, method: 'student_card',
+          identity_type: idTypeA, sponsors,
+          proof_phash: /^[a-f0-9]{16}$/.test(clean(input.proof_phash, 20)) ? clean(input.proof_phash, 20) : null,
+          device_hash: /^[a-f0-9]{16,64}$/.test(clean(input.device_hash, 64)) ? clean(input.device_hash, 64) : null,
+          email_kind: clean(input.email_kind, 20) || null,
+          ocr_school_match: ocr ? ocr.school_match : null, ocr_tail_match: ocr ? ocr.tail_match : null,
+          net_city: probeA ? probeA.city : null,
           card_hash: cardHash, card_no_hash: cardNoHash, card_last4: card.slice(-4), note,
+          proof_type: proofType, proof_image: String(input.proof_image), proof_hash: proof.hash,
+          proof_bytes: proof.bytes, claimed_school: school,
+          sponsor_id: sponsor ? sponsor.verify_id : null,
+          sponsor_nickname: sponsor ? sponsor.nickname : null,
+          sponsor_school: sponsor ? sponsor.school : null,
+          net_org: probeA ? probeA.org : null, net_asn: probeA ? probeA.asn : null,
+          net_ptr: probeA ? probeA.ptr : null, net_score: probeA ? probeA.score : 0,
           cross_signals: crossA.signals, cross_conflicts: crossA.conflicts,
           cross_confidence: crossA.confidence, status: 'pending', lan_key: lanKey(req) });
         notify('forum_verify_pending', { order_id: row.verify_id, status: 'pending', service_type: school });
         return send(req, res, 201, { ok: true, verify_id: row.verify_id, verify_token: token,
           nickname, school, status: 'pending', cross_confidence: crossA.confidence,
-          detail: crossA.conflicts.length ? '已提交人工审核。提醒：当前校园网识别学校和你填的不一致，审核会重点核对。' : '已提交人工审核，通过后自动挂校名' });
+          detail: crossA.conflicts.length ? '已提交凭证人工审核。提醒：当前校园网识别学校和你填的不一致，审核会重点核对。审核中只能浏览，通过后全开并领免费周。' : '已提交凭证人工审核，审核中只能浏览，通过后自动挂校名、全开并领免费周。' });
       });
     }
     if (req.method === 'GET' && path === '/api/forum/verify/status') {
       const idn = await forumIdentity(req, null);
       if (!idn) return send(req, res, 401, { ok: false, detail: '还没有学校认证' });
       await ensureTrial(idn);
+      const sheetRows = await forumAllRows();
       return send(req, res, 200, { ok: true, verify_id: idn.verify_id, nickname: idn.nickname,
         school: idn.school, status: idn.status, method: idn.method, trial: trialInfo(idn),
         cross_confidence: idn.cross_confidence != null ? idn.cross_confidence : null,
         cross_signals: idn.cross_signals || [], cross_conflicts: idn.cross_conflicts || [],
+        identity_type: identityOf(idn), identity_label: IDENTITY[identityOf(idn)].label,
+        badge: identityBadge(idn), verify_expires_at: idn.verify_expires_at || null,
+        verify_sheet: verifySheet(idn, sheetRows),
         detail: idn.status === 'approved' ? '已认证 ' + idn.school
-          : idn.status === 'pending' ? '审核中' : '未通过：' + (idn.reject_reason || '请重新提交') });
+          : idn.status === 'pending' ? '待核验：凭证人工审核中，只能浏览，通过后全开'
+          : idn.status === 'frozen' ? '认证冻结复核中，请联系客服'
+          : '未通过：' + (idn.reject_reason || '请补材料重新提交') });
     }
     if (req.method === 'GET' && path === '/api/admin/forum/verifications') {
       if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
       const rows = (await forumAllRows()).filter(r => r.type === 'forum_verify')
         .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+      const allRows = await forumAllRows();
       return send(req, res, 200, { ok: true, verifications: rows.map(r => ({
         verify_id: r.verify_id, nickname: r.nickname, school: r.school, method: r.method,
         edu_masked: r.edu_masked || null, edu_domain: r.edu_domain || null, card_last4: r.card_last4 || null, note: r.note || '',
+        proof_type: r.proof_type || null, has_proof: Boolean(r.proof_image),
+        proof_hash: r.proof_hash ? r.proof_hash.slice(0, 16) : null,
+        sponsor_nickname: r.sponsor_nickname || null, sponsor_school: r.sponsor_school || null,
+        checklist: ['凭证图学校名与自填学校一致', '凭证图学号尾号与填写尾' + (r.card_last4 || '----') + '一致',
+          '姓名首字/照片无明显拼贴', '冲突信号已看'],
         cross_confidence: r.cross_confidence != null ? r.cross_confidence : null,
         cross_signals: r.cross_signals || [], cross_conflicts: r.cross_conflicts || [], claimed_school: r.claimed_school || null,
+        identity_type: identityOf(r), identity_label: IDENTITY[identityOf(r)].label, badge: identityBadge(r),
+        verify_sheet: verifySheet(r, allRows),
         status: r.status, createdAt: r.createdAt, reviewedAt: r.reviewedAt || null })) });
     }
-    const mVerifyReview = path.match(/^\/api\/admin\/forum\/verifications\/([^/]+)\/(approve|reject)$/);
+    const mVerifyProof = path.match(/^\/api\/admin\/forum\/verifications\/([^/]+)\/proof$/);
+    if (req.method === 'GET' && mVerifyProof) {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await forumAllRows();
+      const r = rows.find(x => x.type === 'forum_verify' && x.verify_id === decodeURIComponent(mVerifyProof[1]));
+      if (!r || !r.proof_image) return send(req, res, 404, { ok: false, detail: '凭证图不存在或已删除' });
+      return send(req, res, 200, { ok: true, proof_type: r.proof_type, proof_image: r.proof_image,
+        school: r.school, card_last4: r.card_last4 || null });
+    }
+    const mVerifyReview = path.match(/^\/api\/admin\/forum\/verifications\/([^/]+)\/(approve|reject|freeze)$/);
     if (req.method === 'POST' && mVerifyReview) {
       if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
       return readBody(req, res, 65536, async input => {
@@ -1605,8 +2116,18 @@ const server = http.createServer(async (req, res) => {
         const r = rows.find(x => x.type === 'forum_verify' && x.verify_id === decodeURIComponent(mVerifyReview[1]));
         if (!r) return send(req, res, 404, { ok: false, detail: '认证申请不存在' });
         if (mVerifyReview[2] === 'approve') { r.status = 'approved'; r.approved = true;
-          if (!r.trial_granted) { grantTrialDays(r, TRIAL_DAYS); grantWelcomeCoupon(r); r.trial_granted = true; } }
+          if (input && ['ambassador','official'].includes(input.identity_type)) {
+            r.identity_type = input.identity_type; r.method = 'admin_grant'; }
+          else if (r.identity_pending && IDENTITY[r.identity_pending]) {
+            r.identity_type = r.identity_pending; r.identity_pending = null;
+            const ed = IDENTITY[r.identity_type].expiryDays;
+            r.verify_expires_at = ed ? new Date(Date.now() + ed * 86400000).toISOString() : null; }
+          if (!r.trial_granted && identityPerm(r, 'freeWeek')) { grantTrialDays(r, TRIAL_DAYS); grantWelcomeCoupon(r); r.trial_granted = true; } }
+        else if (mVerifyReview[2] === 'freeze') { r.status = 'frozen'; r.approved = false;
+          r.reject_reason = clean(input && input.reason, 200) || '被举报冒充学校，冻结复核'; }
         else { r.status = 'rejected'; r.approved = false; r.reject_reason = clean(input && input.reason, 200) || '资料无法核实'; }
+        if (mVerifyReview[2] !== 'freeze' && r.proof_image) {
+          delete r.proof_image; r.proof_deleted_at = now(); }
         r.reviewedAt = now(); r.reviewer = 'admin';
         await saveReview(r);
         return send(req, res, 200, { ok: true, verify_id: r.verify_id, status: r.status });
@@ -1638,6 +2159,7 @@ const server = http.createServer(async (req, res) => {
       return readBody(req, res, 65536, async input => {
         if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
         const idn = await requireVerified(req, res, input); if (!idn) return;
+        if (!identityPerm(idn, 'group')) return send(req, res, 403, { ok: false, detail: IDENTITY[identityOf(idn)].label + '不能建群' });
         const name = clean(input.name, 40), intro = clean(input.intro, 200);
         if (name.length < 2) return send(req, res, 422, { ok: false, detail: '群名至少2个字' });
         if (forumBad(name + intro)) return send(req, res, 422, { ok: false, detail: '内容含不允许发布的信息' });
@@ -1733,6 +2255,7 @@ const server = http.createServer(async (req, res) => {
       return readBody(req, res, 1200000, async input => {
         if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
         const idn = await requireVerified(req, res, input); if (!idn) return;
+        if (!identityPerm(idn, 'dm')) return send(req, res, 403, { ok: false, detail: IDENTITY[identityOf(idn)].label + '不能私聊' });
         const peerId = clean(input.to_id, 60);
         if (!peerId || peerId === idn.verify_id)
           return send(req, res, 422, { ok: false, detail: '不能私聊自己' });
@@ -1814,6 +2337,9 @@ const server = http.createServer(async (req, res) => {
       const replies = rows.filter(r => r.type === 'forum_reply' && r.approved);
       let posts;
       if (scope === 'campus' || scope === 'school') {
+        const reader = await forumIdentity(req, null);
+        if (reader && reader.status === 'approved' && !identityPerm(reader, 'campusRead'))
+          return send(req, res, 403, { ok: false, detail: IDENTITY[identityOf(reader)].label + '不能进校内版块' });
         /* 校内合并: 同校帖 + 同校园网帖, 一个版块 */
         const lk = lanKey(req);
         posts = rows.filter(r => r.type === 'forum_post' && r.approved &&
@@ -1843,7 +2369,7 @@ const server = http.createServer(async (req, res) => {
       const total = posts.length;
       return send(req, res, 200, { ok: true, scope, total, posts: posts.slice(offset, offset + limit)
         .map(r => { const rs = replies.filter(x => x.post_id === r.post_id);
-          const p = forumPublic(r, rs.length);
+          const p = forumPublic(r, rs.length, true);
           p.last_reply_at = rs.length ? rs.map(x => x.createdAt).sort().pop() : r.createdAt;
           return p; }) });
     }
@@ -1855,6 +2381,8 @@ const server = http.createServer(async (req, res) => {
         const nickname = idn.nickname, school = idn.school;
         const title = clean(input.title, 80);
         const scope = input.scope === 'campus' ? 'school' : (['all', 'school', 'lan'].includes(input.scope) ? input.scope : 'all');
+        if ((scope === 'school' || scope === 'lan') && !identityPerm(idn, 'campusPost'))
+          return send(req, res, 403, { ok: false, detail: IDENTITY[identityOf(idn)].label + '不能在校内版块发帖，只能在大论坛交流' });
         const category = ['交流', '学习', '校园', '求助', '活动', '闲聊', '考研保研', '就业实习', '二手', '失物招领', '拼车拼单', '社团', '树洞', '课程'].includes(input.category) ? input.category : '交流';
         if (title.length < 2) return send(req, res, 422, { ok: false, detail: '标题至少2个字' });
         if (forumBad(title)) return send(req, res, 422, { ok: false, detail: '内容含不允许发布的信息' });
@@ -1864,7 +2392,8 @@ const server = http.createServer(async (req, res) => {
         const email = await authUser(req);
         const r = Object.assign({ review_id: pid, post_id: pid, order_id: pid, type: 'forum_post', scope, category,
           nickname, school, title, lan_key: lanKey(req), user_email: email || null,
-          author_id: idn.verify_id, verified: true, anonymous: Boolean(input.anonymous), views: 0, liked_by: [], pinned: false, essence: false,
+          author_id: idn.verify_id, verified: true, identity_type: identityOf(idn), badge: identityBadge(idn),
+          ad: identityOf(idn) === 'merchant', anonymous: Boolean(input.anonymous), views: 0, liked_by: [], pinned: false, essence: false,
           tags: (Array.isArray(input.tags) ? input.tags : []).map(t => clean(t, 16)).filter(Boolean).slice(0, 3), post_status: 'open', price: (category === '二手' && Number(input.price) > 0) ? Math.min(100000, Math.round(Number(input.price))) : null,
           rating: 0, approved: true, status: 'open', createdAt: now() }, f);
         const pollOpts = (Array.isArray(input.poll_options) ? input.poll_options : [])
@@ -2012,7 +2541,7 @@ const server = http.createServer(async (req, res) => {
           return { r, score: uniq * 4 + rs.length + (r.liked_by || []).length * 2 + (cstDay(r.createdAt) === today ? 2 : 0), rc: rs.length }; })
         .sort((a, b) => b.score - a.score).slice(0, 10);
       return send(req, res, 200, { ok: true, date: today,
-        posts: posts.map(x => Object.assign(forumPublic(x.r, x.rc), { top_score: x.score })) });
+        posts: posts.map(x => Object.assign(forumPublic(x.r, x.rc, true), { top_score: x.score })) });
     }
     if (req.method === 'GET' && path === '/api/forum/activity') {
       const rows = await forumAllRows();
@@ -2030,7 +2559,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && path === '/api/forum/invite') {
       const idn = await requireVerified(req, res, {}); if (!idn) return;
       await ensureTrial(idn);
-      if (!idn.invite_code) { idn.invite_code = 'BQ-' + crypto.randomBytes(3).toString('hex').toUpperCase(); await saveReview(idn); }
+      if (!idn.invite_code) { idn.invite_code = 'BQ-' + crypto.randomBytes(4).toString('hex').toUpperCase(); await saveReview(idn); }
       return send(req, res, 200, { ok: true, invite_code: idn.invite_code,
         invite_count: idn.invite_count || 0, invited: Boolean(idn.invited_by), trial: trialInfo(idn),
         link: '/forum?invite=' + idn.invite_code,
@@ -2038,7 +2567,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && path === '/api/forum/invite/redeem') {
       if (rateLimited(req, 10, 'forum-invite')) return send(req, res, 429, { ok: false, detail: '太频繁' });
-      return readBody(req, res, 16384, async input => {
+      return readBody(req, res, 16384, input => withPayLock(async () => {
         const idn = await requireVerified(req, res, input || {}); if (!idn) return;
         const code = clean((input || {}).code, 20).toUpperCase();
         if (idn.invited_by) return send(req, res, 422, { ok: false, detail: '你已经用过邀请码了' });
@@ -2059,7 +2588,244 @@ const server = http.createServer(async (req, res) => {
         return send(req, res, 200, { ok: true, same_school: sameSchool, ladder_bonus: ladder,
           bonus: 10 + (sameSchool ? 10 : 0), trial: trialInfo(idn), inviter_trial_until: inviter.trial_until,
           detail: '邀请成功,积分已到账;邀请人免费期+7天,你也已开通免费一星期' });
+      }));
+    }
+    if (req.method === 'POST' && path === '/api/forum/verify/visitor') {
+      if (rateLimited(req, 10, 'forum-visitor')) return send(req, res, 429, { ok: false, detail: '太频繁' });
+      return readBody(req, res, 16384, async input => {
+        const nickname = clean((input || {}).nickname, 24);
+        if (!nickname || forumBad(nickname)) return send(req, res, 422, { ok: false, detail: '填个昵称' });
+        if (/管理员|官方|宝库官方|客服|小黑|小墨|站长|admin/i.test(nickname))
+          return send(req, res, 422, { ok: false, detail: '这个昵称不能用' });
+        const { row, token } = await createVerification({ nickname, school: '', method: 'visitor',
+          identity_type: 'visitor', status: 'approved', approved: true, reviewedAt: now() });
+        return send(req, res, 201, { ok: true, verify_id: row.verify_id, verify_token: token,
+          nickname, school: '', status: 'approved', identity_type: 'visitor', badge: '访客',
+          detail: '访客身份已开通：可浏览大论坛和回复，不挂学校徽章；认证学校后全开' });
       });
+    }
+    if (req.method === 'POST' && path === '/api/forum/verify/identity-change') {
+      if (rateLimited(req, 6, 'forum-idchange')) return send(req, res, 429, { ok: false, detail: '太频繁' });
+      return readBody(req, res, 900000, async input => {
+        const idn = await forumIdentity(req, input || {});
+        if (!idn) return send(req, res, 401, { ok: false, detail: '先登录认证身份' });
+        const to = clean((input || {}).to, 30);
+        if (!IDENTITY[to] || IDENTITY[to].adminOnly || to === 'visitor')
+          return send(req, res, 422, { ok: false, detail: '这个身份不能自助变更' });
+        const proofType = clean((input || {}).proof_type, 20);
+        if (!IDENTITY[to].proof.includes(proofType))
+          return send(req, res, 422, { ok: false, detail: IDENTITY[to].label + '要用这些凭证：' + IDENTITY[to].proof.join('/') });
+        const proof = parseProofImage((input || {}).proof_image);
+        if (!proof) return send(req, res, 422, { ok: false, detail: '凭证图不对，传 png/jpg/webp 压缩图' });
+        const rows = await forumAllRows();
+        if (rows.some(r => r.type === 'forum_verify' && r.proof_hash === proof.hash &&
+            r.verify_id !== idn.verify_id && r.status !== 'rejected'))
+          return send(req, res, 409, { ok: false, detail: '这张凭证图已经被用过了' });
+        idn.identity_pending = to; idn.proof_type = proofType;
+        idn.proof_image = String(input.proof_image); idn.proof_hash = proof.hash;
+        idn.status = 'pending'; idn.approved = false;
+        await saveReview(idn);
+        return send(req, res, 200, { ok: true, identity_pending: to,
+          detail: '身份变更已提交人工审核（毕业转校友等），审核中只能浏览，通过后按新身份全开' });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/forum/onboarding') {
+      const idn = await forumIdentity(req, {});
+      const rows = await forumAllRows();
+      const steps = [
+        { k:'verify', label:'完成身份认证', done: Boolean(idn && idn.status === 'approved') },
+        { k:'checkin', label:'每日签到', done: Boolean(idn && (idn.checkins || []).length) },
+        { k:'resource', label:'看一份资料', done: Boolean(idn && (idn.resource_unlocks || []).length) },
+        { k:'post', label:'发第一帖', done: Boolean(idn && rows.some(r => r.type === 'forum_post' && r.author_id === idn.verify_id)) },
+        { k:'invite', label:'邀请一位同学', done: Boolean(idn && (idn.invite_count || 0) > 0) }];
+      return send(req, res, 200, { ok: true, steps,
+        done: steps.filter(x => x.done).length, total: steps.length });
+    }
+    if (req.method === 'GET' && path === '/api/forum/school-heat') {
+      const rows = await forumAllRows();
+      const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+      const by = {};
+      for (const r of rows) {
+        if (r.type === 'forum_verify' && r.status === 'approved' && r.school) {
+          by[r.school] = by[r.school] || { school: r.school, members: 0, posts: 0, today_active: new Set() };
+          by[r.school].members++;
+        }
+        if (r.type === 'forum_post' && r.approved && r.school) {
+          by[r.school] = by[r.school] || { school: r.school, members: 0, posts: 0, today_active: new Set() };
+          by[r.school].posts++;
+          if (String(r.createdAt || '').slice(0, 10) === today && r.author_id) by[r.school].today_active.add(r.author_id);
+        }
+      }
+      const list = Object.values(by).map(x => ({ school: x.school, members: x.members,
+        posts: x.posts, today_active: x.today_active.size,
+        heat: x.members * 2 + x.posts + x.today_active.size * 5 }))
+        .sort((a, b) => b.heat - a.heat).slice(0, 30);
+      return send(req, res, 200, { ok: true, schools: list, note: '只聚合计数，不露个人' });
+    }
+    if (req.method === 'GET' && path === '/api/forum/resource-requests') {
+      const rows = await forumRows();
+      const want = rows.filter(r => r.type === 'forum_post' && r.approved &&
+        /求资料|求.*(真题|笔记|课件|模板)/.test(r.title + r.text));
+      return send(req, res, 200, { ok: true, total: want.length,
+        requests: want.slice(0, 50).map(r => ({ post_id: r.post_id, title: r.title,
+          school: r.school, category: r.category, createdAt: r.createdAt })) });
+    }
+    if (req.method === 'GET' && path === '/api/forum/faq') {
+      const q = clean(url.searchParams.get('q'), 60).toLowerCase();
+      const FAQ = [
+        ['怎么认证学校', '校园邮箱验证码自动通过；没有校园邮箱/没连校园网，传学生证等凭证图人工审核；访客可直接进。'],
+        ['免费一星期', '学生/准新生/教师/教职工认证通过自动开通7天：资料库积分资料免费解锁+5元新人券，邀请好友再续7天。'],
+        ['积分怎么用', '签到发帖回复攒分，100分抵1元，兑换券下单报价时直接减价。'],
+        ['下单多久交付', '下单后客服确认需求与报价，付款后按约定时间交付成品，订单页可看进度。'],
+        ['退款', '未开始全额，看样不满意退70%，交付不合格按比例，投诉页提交小黑处理。'],
+        ['商家能发帖吗', '商家营业执照审核后挂商家徽章，只能在大论坛发并带广告标识，不能进校内版块冒充学生。']];
+      const hit = FAQ.filter(x => !q || (x[0] + x[1]).toLowerCase().includes(q));
+      return send(req, res, 200, { ok: true, faq: hit.map(x => ({ q: x[0], a: x[1] })) });
+    }
+    if (req.method === 'GET' && path === '/api/admin/anti-cheat') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await forumAllRows();
+      const users = rows.filter(r => r.type === 'forum_verify');
+      const byDevice = {}, byProof = {};
+      users.forEach(u => { if (u.device_hash) (byDevice[u.device_hash] = byDevice[u.device_hash] || []).push(u);
+        if (u.proof_hash) (byProof[u.proof_hash] = byProof[u.proof_hash] || []).push(u); });
+      return send(req, res, 200, { ok: true,
+        device_reuse: Object.values(byDevice).filter(x => x.length > 1)
+          .map(x => x.map(u => ({ verify_id: u.verify_id, school: u.school, status: u.status }))),
+        proof_reuse: Object.values(byProof).filter(x => x.length > 1)
+          .map(x => x.map(u => ({ verify_id: u.verify_id, school: u.school, status: u.status }))),
+        frozen: users.filter(u => u.status === 'frozen').length,
+        pending: users.filter(u => u.status === 'pending').length,
+        reports: rows.filter(r => r.type === 'forum_report').length });
+    }
+    if (req.method === 'GET' && path === '/api/admin/dashboard') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await forumAllRows();
+      const orders = USE_SB ? await sbSelect('orders', 'select=*&limit=1000').catch(() => []) :
+        [...mem.orders.values()];
+      const paid = orders.filter(o => ['paid','making','preview','accepted','done'].includes(o.status));
+      return send(req, res, 200, { ok: true, note: '各口径分开，禁止混报',
+        registered_users: USE_SB ? null : mem.users.size,
+        verified: rows.filter(r => r.type === 'forum_verify' && r.status === 'approved').length,
+        pending_verify: rows.filter(r => r.type === 'forum_verify' && r.status === 'pending').length,
+        posts: rows.filter(r => r.type === 'forum_post' && r.approved).length,
+        resource_downloads: rows.filter(r => r.type === 'forum_resource')
+          .reduce((n, r) => n + (r.downloads || 0), 0),
+        orders_total: orders.length, orders_paid: paid.length,
+        revenue_yuan: paid.reduce((n, o) => n + (Number(o.paid_amount || o.amount) || 0), 0) });
+    }
+    if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
+      if (rateLimited(req, 6, 'amb-apply')) return send(req, res, 429, { ok: false, detail: '太频繁' });
+      return readBody(req, res, 16384, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        if (!['student_undergrad','student_college','student_master','student_phd','teacher','staff'].includes(identityOf(idn)))
+          return send(req, res, 403, { ok: false, detail: '只有已认证学生/教师能申请校园大使' });
+        if (idn.ambassador) return send(req, res, 409, { ok: false, detail: '你已经是校园大使了' });
+        const reason = clean((input || {}).reason, 500), resources = clean((input || {}).resources, 500);
+        if (reason.length < 10) return send(req, res, 422, { ok: false, detail: '写清申请理由(至少10字):为什么想当大使、能带来什么' });
+        const rows = await forumAllRows();
+        if (rows.some(r => r.type === 'forum_ambassador_apply' && r.verify_id === idn.verify_id && r.status === 'pending'))
+          return send(req, res, 409, { ok: false, detail: '申请审核中,不要重复提交' });
+        const aid = 'FA-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+        await saveReview({ review_id: aid, order_id: aid, type: 'forum_ambassador_apply',
+          verify_id: idn.verify_id, nickname: idn.nickname, school: idn.school,
+          identity_type: identityOf(idn), reason, resources,
+          rating: 0, approved: false, status: 'pending', createdAt: now() });
+        return send(req, res, 201, { ok: true, apply_id: aid, status: 'pending',
+          detail: '大使申请已提交人工审核,通过后挂大使徽章并开通专属邀请归因' });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/forum/ambassador/me') {
+      const idn = await forumIdentity(req, {});
+      if (!idn) return send(req, res, 401, { ok: false, detail: '先认证' });
+      const rows = await forumAllRows();
+      const granted = await settleAmbassadorRewards(idn, rows);
+      await settleOrderEarnings(idn);
+      if (!idn.invite_code && idn.ambassador) {
+        idn.invite_code = 'BQ-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+        await saveReview(idn);
+      }
+      const apply = rows.filter(r => r.type === 'forum_ambassador_apply' && r.verify_id === idn.verify_id)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+      return send(req, res, 200, { ok: true, ambassador: Boolean(idn.ambassador),
+        apply_status: apply ? apply.status : null, badge: identityBadge(idn),
+        invite_code: idn.invite_code || null,
+        invite_link: idn.invite_code ? '/forum?invite=' + idn.invite_code : null,
+        stats: idn.ambassador ? ambassadorStats(idn, rows) : null,
+        earnings: earningsSummary(idn), rewards_granted_now: granted,
+        materials: idn.ambassador ? {
+          poster: '宝库校园论坛招募同校同学:认证挂校名、校内版块、资料库免费周。扫码/链接进:' + (idn.invite_code ? '/forum?invite=' + idn.invite_code : ''),
+          share_card: '我是' + idn.school + '校园大使,邀你进宝库校内论坛,认证送免费一星期+5元券',
+          script: '同学你好,' + idn.school + '在宝库开了校内论坛,认证后能看同校帖、下载资料,新人免费7天。用我的链接进:' + (idn.invite_code ? '/forum?invite=' + idn.invite_code : '') } : null });
+    }
+    if (req.method === 'POST' && path === '/api/forum/ambassador/quit') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      idn.ambassador = false; idn.ambassador_quit_at = now();
+      await saveReview(idn);
+      return send(req, res, 200, { ok: true, detail: '已退出校园大使,已攒积分保留' });
+    }
+    if (req.method === 'GET' && path === '/api/forum/ambassador/leaderboard') {
+      const rows = await forumAllRows();
+      const list = rows.filter(r => r.type === 'forum_verify' && r.ambassador && r.status === 'approved')
+        .map(u => { const st = ambassadorStats(u, rows);
+          return { nickname: u.nickname, school: u.school, level: st.level,
+            verified: st.verified, active: st.active }; })
+        .sort((a, b) => b.verified - a.verified).slice(0, 50);
+      return send(req, res, 200, { ok: true, ambassadors: list, note: '只聚合邀请/活跃数' });
+    }
+    if (req.method === 'GET' && path === '/api/forum/earnings') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      const rows = await forumAllRows();
+      await settleAmbassadorRewards(idn, rows);
+      await settleOrderEarnings(idn);
+      return send(req, res, 200, { ok: true, earnings: earningsSummary(idn),
+        paths: ['校园大使邀请同学认证+活跃+30分/人', '资料被下载+2分/次',
+          '最佳回复+15分', '活动组织与优质帖由管理员奖励积分'] });
+    }
+    if (req.method === 'GET' && path === '/api/admin/ambassadors') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await forumAllRows();
+      return send(req, res, 200, { ok: true,
+        applies: rows.filter(r => r.type === 'forum_ambassador_apply')
+          .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+          .map(r => ({ apply_id: r.review_id, verify_id: r.verify_id, nickname: r.nickname,
+            school: r.school, identity_type: r.identity_type, reason: r.reason,
+            resources: r.resources, status: r.status, createdAt: r.createdAt })),
+        ambassadors: rows.filter(r => r.type === 'forum_verify' && r.ambassador)
+          .map(u => Object.assign({ verify_id: u.verify_id, nickname: u.nickname, school: u.school,
+            status: u.status }, ambassadorStats(u, rows),
+            { earnings_total: earningsSummary(u).total_points })) });
+    }
+    const mAmbReview = path.match(/^\/api\/admin\/ambassadors\/([^/]+)\/(approve|reject|revoke)$/);
+    if (req.method === 'POST' && mAmbReview) {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await forumAllRows();
+      const app = rows.find(r => r.type === 'forum_ambassador_apply' &&
+        r.review_id === decodeURIComponent(mAmbReview[1]));
+      const targetId = app ? app.verify_id : decodeURIComponent(mAmbReview[1]);
+      const user = rows.find(r => r.type === 'forum_verify' && r.verify_id === targetId);
+      if (!user) return send(req, res, 404, { ok: false, detail: '用户不存在' });
+      if (mAmbReview[2] === 'approve') {
+        if (app) { app.status = 'approved'; app.approved = true; await saveReview(app); }
+        user.ambassador = true; user.ambassador_since = now();
+        if (!user.invite_code) user.invite_code = 'BQ-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+      } else if (mAmbReview[2] === 'reject') {
+        if (app) { app.status = 'rejected'; await saveReview(app); }
+      } else { user.ambassador = false; user.ambassador_revoked_at = now(); }
+      await saveReview(user);
+      return send(req, res, 200, { ok: true, verify_id: user.verify_id,
+        ambassador: Boolean(user.ambassador), badge: identityBadge(user) });
+    }
+    if (req.method === 'GET' && path === '/api/admin/earnings') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await forumAllRows();
+      const users = rows.filter(r => r.type === 'forum_verify' && (r.earnings || []).length);
+      return send(req, res, 200, { ok: true,
+        ledger: users.map(u => ({ verify_id: u.verify_id, nickname: u.nickname, school: u.school,
+          ambassador: Boolean(u.ambassador), summary: earningsSummary(u) })),
+        totals: { users: users.length,
+          pending_points: users.reduce((n, u) => n + earningsSummary(u).pending_points, 0),
+          available_points: users.reduce((n, u) => n + earningsSummary(u).available_points, 0) } });
     }
     if (req.method === 'POST' && path === '/api/forum/checkin') {
       const idn = await requireVerified(req, res, {}); if (!idn) return;
@@ -2079,7 +2845,7 @@ const server = http.createServer(async (req, res) => {
       const reps = rows.filter(r => r.type === 'forum_reply' && r.approved);
       const posts = rows.filter(r => r.type === 'forum_post' && r.approved && (idn.bookmarks || []).includes(r.post_id))
         .concat(POST_SEED.filter(x => (idn.bookmarks || []).includes(x.post_id)).map(x => seedPost(x.post_id)));
-      return send(req, res, 200, { ok: true, posts: posts.map(r => forumPublic(r, reps.filter(x => x.post_id === r.post_id).length)) });
+      return send(req, res, 200, { ok: true, posts: posts.map(r => forumPublic(r, reps.filter(x => x.post_id === r.post_id).length, true)) });
     }
     if (req.method === 'GET' && path === '/api/admin/forum/reports') {
       if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
@@ -2218,12 +2984,14 @@ const server = http.createServer(async (req, res) => {
       if (rateLimited(req, 6, 'forum-resource')) return send(req, res, 429, { ok:false, detail:'分享太频繁' });
       return readBody(req, res, 32768, async input => {
         const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        if (!identityPerm(idn, 'resourceShare')) return send(req, res, 403, { ok:false, detail: IDENTITY[identityOf(idn)].label + '不能分享资料' });
         const title = clean((input||{}).title, 80), cat = clean((input||{}).cat, 20) || '资料';
         const subject = clean((input||{}).subject, 40), desc = clean((input||{}).desc, 500);
         const link = clean((input||{}).link, 500);
         const cost = Math.max(0, Math.min(50, Math.round(Number((input||{}).cost) || 0)));
         if (title.length < 4 || !desc) return send(req, res, 422, { ok:false, detail:'标题和介绍写清楚' });
-        if (!/^(https:\/\/|\/)/.test(link)) return send(req, res, 422, { ok:false, detail:'链接填 https 开头或站内路径' });
+        if (!(/^(https:\/\/[^\s/]+\S*|\/(?![/\\])\S*)$/.test(link)) || /[\s\\]/.test(link))
+          return send(req, res, 422, { ok:false, detail:'链接填 https 开头或站内路径' });
         if (forumBad(title+desc)) return send(req, res, 422, { ok:false, detail:'内容含不允许发布的信息' });
         const rid = 'FR-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
         const r = { review_id:rid, order_id:rid, resource_id:rid, type:'forum_resource', author_id:idn.verify_id,
@@ -2237,6 +3005,8 @@ const server = http.createServer(async (req, res) => {
     if (mResAct && req.method === 'POST') {
       return readBody(req, res, 16384, async input => {
         const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        if (mResAct[2] === 'download' && !identityPerm(idn, 'resourceDownload'))
+          return send(req, res, 403, { ok:false, detail: IDENTITY[identityOf(idn)].label + '不能下载资料，认证学校身份后可用' });
         const rid = decodeURIComponent(mResAct[1]);
         const seed = RESOURCE_SEED.find(r => r.resource_id === rid);
         const rows = await forumAllRows();
@@ -2263,7 +3033,17 @@ const server = http.createServer(async (req, res) => {
             idn.resource_unlocks.push(rid);
           }
         }
-        if (!seed && !own) { r.downloads = (r.downloads||0) + 1; await saveReview(r); }
+        if (!seed && !own) { r.downloaded_by = r.downloaded_by || [];
+          if (!r.downloaded_by.includes(idn.verify_id)) { r.downloaded_by.push(idn.verify_id);
+            r.downloads = (r.downloads||0) + 1; await saveReview(r);
+            const author = rows.find(x => x.type === 'forum_verify' && x.verify_id === r.author_id);
+            if (author && author.status === 'approved') {
+              const share = charged ? Math.round(charged * EARN_RULES.resource_unlock_share)
+                : EARN_RULES.resource_download_points;
+              if (share > 0) { earnEntry(author, charged ? 'resource_unlock_share' : 'resource_download',
+                share, '资料被下载:' + r.title, 'available');
+                author.invite_bonus = (author.invite_bonus || 0) + (charged ? share : 0);
+                await saveReview(author); } } } }
         await saveReview(idn);
         return send(req, res, 200, { ok:true, link:r.link, charged, trial_free:trialFree, trial:trialInfo(idn), downloads:r.downloads||0 });
       });
@@ -2301,7 +3081,7 @@ const server = http.createServer(async (req, res) => {
         checkin:{ total:(idn.checkins||[]).length } });
     }
     if (req.method === 'POST' && path === '/api/forum/redeem') {
-      return readBody(req, res, 16384, async input => {
+      return readBody(req, res, 16384, input => withPayLock(async () => {
         const idn = await requireVerified(req, res, input || {}); if (!idn) return;
         const yuan = Number((input||{}).yuan);
         if (![1,3,5,10].includes(yuan)) return send(req, res, 422, { ok:false, detail:'只能兑换1/3/5/10元券' });
@@ -2309,7 +3089,7 @@ const server = http.createServer(async (req, res) => {
         const w = forumWallet(rows, idn);
         if (w.balance < yuan*100) return send(req, res, 422, { ok:false, detail:'积分不够,需要'+(yuan*100)+'分,你有'+w.balance+'分' });
         idn.points_spent = (idn.points_spent || 0) + yuan*100;
-        const code = 'BK-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+        const code = 'BK-' + crypto.randomBytes(6).toString('hex').toUpperCase();
         idn.coupons = idn.coupons || [];
         const coupon = { code, yuan, used:false, createdAt:now(),
           expires_at:new Date(Date.now()+30*86400000).toISOString() };
@@ -2317,7 +3097,7 @@ const server = http.createServer(async (req, res) => {
         await saveReview(idn);
         return send(req, res, 201, { ok:true, coupon, balance: forumWallet(await forumAllRows(), idn).balance,
           detail:'兑换成功,下单报价时把券码发客服,报价直接减'+yuan+'元' });
-      });
+      }));
     }
     if (req.method === 'POST' && path === '/api/complaints') {
       if (rateLimited(req, 10, 'complaint')) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
@@ -2342,7 +3122,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && path === '/api/admin/reviews') {
       if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
-      return send(req, res, 200, { ok: true, reviews: await listReviews(false) });
+      const rows = (await listReviews(false)).filter(r => !r.type);
+      return send(req, res, 200, { ok: true, reviews: rows });
     }
     const mReviewApprove = path.match(/^\/api\/admin\/reviews\/([^/]+)\/approve$/);
     if (req.method === 'POST' && mReviewApprove) {
@@ -2482,6 +3263,10 @@ const server = http.createServer(async (req, res) => {
           await refreshOrder(o, id);
           if (!await canAccess(req, o, input.contact))
             return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
+          if (action === 'accept' && o.status !== 'preview')
+            return send(req, res, 409, { ok: false, detail: '待验收时才能确认验收，当前状态：' + (LABELS[o.status] || o.status) });
+          if (action === 'revise' && !['preview', 'accepted'].includes(o.status))
+            return send(req, res, 409, { ok: false, detail: '待验收或已验收时才能提修改，当前状态：' + (LABELS[o.status] || o.status) });
           o.status = action === 'accept' ? 'accepted' : 'revising';
           event(o, o.status, clean(input.note, 1000));
           await saveOrder(o); notify('order_' + o.status, o);
@@ -2501,13 +3286,18 @@ const server = http.createServer(async (req, res) => {
           if (!admin && kind !== 'material')
             return send(req, res, 403, { ok: false, detail: '客户只能传资料原件' });
           const b64 = String(input.data_base64 || '');
-          const size = Math.floor(b64.length * 3 / 4);
-          if (!b64 || size > MAX_FILE) return send(req, res, 422, { ok: false, detail: '文件为空或超过3MB' });
-          const name = clean(input.name, 160).replace(/[\\/]/g, '_') || 'file';
-          if (/\.(exe|bat|cmd|sh|js|html|htm|svg)$/i.test(name))
+          if (!b64 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64))
+            return send(req, res, 422, { ok: false, detail: '文件数据不对，请重新选择文件' });
+          const size = Math.floor(b64.length * 3 / 4) - (b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0);
+          if (!size || size > MAX_FILE) return send(req, res, 422, { ok: false, detail: '文件为空或超过3MB' });
+          const name = clean(input.name, 160).replace(/[\\/]/g, '_').replace(/^\.+/, '') || 'file';
+          if (/\.(exe|bat|cmd|sh|ps1|vbs|jar|apk|msi|dll|com|scr|js|mjs|cjs|html|htm|xhtml|svg|php|jsp|asp|aspx)$/i.test(name))
             return send(req, res, 422, { ok: false, detail: '这类文件不收，请压缩后传' });
+          const rawMime = clean(input.mime, 80).toLowerCase();
+          const mime = /^(image\/(png|jpeg|gif|webp|bmp)|application\/(pdf|zip|msword|vnd\.openxmlformats-officedocument\.[a-z.]+|vnd\.ms-[a-z]+|octet-stream)|text\/(plain|csv|markdown)|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+)$/.test(rawMime)
+            ? rawMime : 'application/octet-stream';
           const f = { file_id: 'F' + Date.now().toString(36).toUpperCase() + (seq++), order_id: id,
-            kind, name, mime: clean(input.mime, 80) || 'application/octet-stream', size,
+            kind, name, mime, size,
             data_base64: b64, createdAt: now() };
           await saveFile(f);
           await withPayLock(async () => { await refreshOrder(o, id);
@@ -2550,5 +3340,9 @@ const server = http.createServer(async (req, res) => {
     return send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' });
   }
 });
+server.headersTimeout = 10000;
+server.requestTimeout = 60000;
+server.keepAliveTimeout = 5000;
+server.maxHeadersCount = 100;
 server.listen(port, '0.0.0.0', () =>
   console.log('order-api listening on ' + port + ' db=' + (USE_SB ? 'supabase' : 'memory')));
