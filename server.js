@@ -83,7 +83,8 @@ setInterval(() => { const t = Date.now();
   for (const [k, v] of mailCodes) if (v.exp < t - 86400000) mailCodes.delete(k);
 }, 300000).unref();
 const hits = new Map();
-const loginFails = new Map(); // email -> [timestamps], 10 fails/10min locks
+const loginFails = new Map();
+const trafficAgg = new Map(); // date -> {page:count, from:count} aggregate only // email -> [timestamps], 10 fails/10min locks
 const LABELS = { pending_clarify: '待问清要求', quoted: '待付款', deposit_paid: '已付定金', in_progress: '制作中',
   preview: '待验收', revising: '修改中', accepted: '已验收', balance_paid: '已付尾款', unlocked: '已解锁交付',
   delivered: '已交付', cancelled: '已取消', refunded: '已退款' };
@@ -1542,7 +1543,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -2701,21 +2702,103 @@ const server = http.createServer(async (req, res) => {
         pending: users.filter(u => u.status === 'pending').length,
         reports: rows.filter(r => r.type === 'forum_report').length });
     }
+    if (req.method === 'POST' && path === '/api/track') {
+      if (rateLimited(req, 120, 'track')) return send(req, res, 429, { ok: false, detail: 'too fast' });
+      return readBody(req, res, 4096, async input => {
+        const page = clean((input || {}).page, 40).replace(/[^a-z0-9_\/-]/gi, '') || 'home';
+        const from = clean((input || {}).from, 40).replace(/[^a-z0-9_-]/gi, '') || 'direct';
+        const day = now().slice(0, 10);
+        const cur = trafficAgg.get(day) || { pages: {}, froms: {}, total: 0 };
+        cur.pages[page] = (cur.pages[page] || 0) + 1;
+        cur.froms[from] = (cur.froms[from] || 0) + 1;
+        cur.total++;
+        trafficAgg.set(day, cur);
+        return send(req, res, 200, { ok: true });
+      });
+    }
     if (req.method === 'GET' && path === '/api/admin/dashboard') {
       if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
       const rows = await forumAllRows();
-      const orders = USE_SB ? await sbSelect('orders', 'select=*&limit=1000').catch(() => []) :
-        [...mem.orders.values()];
-      const paid = orders.filter(o => ['paid','making','preview','accepted','done'].includes(o.status));
-      return send(req, res, 200, { ok: true, note: '各口径分开，禁止混报',
-        registered_users: USE_SB ? null : mem.users.size,
-        verified: rows.filter(r => r.type === 'forum_verify' && r.status === 'approved').length,
-        pending_verify: rows.filter(r => r.type === 'forum_verify' && r.status === 'pending').length,
-        posts: rows.filter(r => r.type === 'forum_post' && r.approved).length,
-        resource_downloads: rows.filter(r => r.type === 'forum_resource')
-          .reduce((n, r) => n + (r.downloads || 0), 0),
-        orders_total: orders.length, orders_paid: paid.length,
-        revenue_yuan: paid.reduce((n, o) => n + (Number(o.paid_amount || o.amount) || 0), 0) });
+      const orders = await listOrders(() => true).catch(() => []);
+      let regUsers = null, regTrend = null;
+      if (USE_SB) {
+        const u = await sbSelect('shop_users', 'select=email,created_at&limit=5000').catch(() => null);
+        if (u) { regUsers = u.length;
+          regTrend = {}; u.forEach(x => { const d = String(x.created_at || '').slice(0, 10);
+            if (d) regTrend[d] = (regTrend[d] || 0) + 1; }); }
+      } else { regUsers = mem.users.size; regTrend = {}; }
+      const dayKey = d => new Date(Date.now() - d * 864e5).toISOString().slice(0, 10);
+      const trend = n => Array.from({ length: n }, (_, i) => {
+        const d = dayKey(n - 1 - i);
+        const cnt = (type, pred) => rows.filter(r => r.type === type &&
+          String(r.createdAt || '').slice(0, 10) === d && (!pred || pred(r))).length;
+        return { date: d, registered: (regTrend && regTrend[d]) || 0,
+          verified: cnt('forum_verify', r => r.status === 'approved'),
+          posts: cnt('forum_post'), replies: cnt('forum_reply'),
+          orders: orders.filter(o => String(o.createdAt || '').slice(0, 10) === d).length,
+          traffic: (trafficAgg.get(d) || {}).total || 0 };
+      });
+      const verify = rows.filter(r => r.type === 'forum_verify');
+      const approved = verify.filter(r => r.status === 'approved');
+      const by = (arr, f) => { const m = {}; arr.forEach(x => { const k = f(x) || 'unknown';
+        m[k] = (m[k] || 0) + 1; }); return m; };
+      const paidSt = ['deposit_paid','in_progress','preview','revising','accepted','balance_paid','unlocked','delivered'];
+      const paid = orders.filter(o => paidSt.includes(o.status));
+      const revenue = paid.reduce((n, o) => n + (Number(o.paid_amount) || 0), 0);
+      const quotedAmt = orders.filter(o => o.quote_amount)
+        .reduce((n, o) => n + (Number(o.quote_amount) || 0), 0);
+      const couponOff = orders.reduce((n, o) => n + (Number(o.coupon_yuan) || 0), 0);
+      const pointsLiab = approved.reduce((n, u) => n + forumLevel(rows, u.verify_id).points, 0);
+      const earnPend = approved.reduce((n, u) => n + (u.earnings || [])
+        .filter(e => e.status === 'pending').reduce((m, e) => m + (e.points || 0), 0), 0);
+      const trafficDays = [...trafficAgg.entries()].sort().slice(-30)
+        .map(([date, v]) => ({ date, total: v.total, pages: v.pages, froms: v.froms }));
+      const trafficTotal = trafficDays.reduce((n, d) => n + d.total, 0);
+      const funnel = { visits: trafficTotal, registered: regUsers,
+        verified: approved.length,
+        consulted: rows.filter(r => r.type === 'complaint').length + orders.length,
+        ordered: orders.length, paid: paid.length };
+      const rate = (a, b) => b ? Math.round(a / b * 1000) / 10 : null;
+      return send(req, res, 200, { ok: true,
+        note: '口径:真实到账=paid_amount合计,报价=quote_amount合计,分开不混;流量为聚合计数(重启清零,前端埋点后累积);注册趋势依赖shop_users.created_at',
+        registered_users: regUsers,
+        registered_today: (regTrend && regTrend[dayKey(0)]) || 0,
+        trend7: trend(7), trend30: trend(30),
+        verified: approved.length,
+        pending_verify: verify.filter(r => r.status === 'pending').length,
+        verify_rate_pct: regUsers ? rate(approved.length, regUsers) : null,
+        identity_dist: by(approved, u => identityOf(u)),
+        school_dist: by(approved.filter(u => u.school), u => u.school),
+        traffic: { total: trafficTotal, days: trafficDays },
+        forum: { posts: rows.filter(r => r.type === 'forum_post' && r.approved).length,
+          replies: rows.filter(r => r.type === 'forum_reply').length,
+          checkins: approved.reduce((n, u) => n + (u.checkins || []).length, 0),
+          resource_downloads: rows.filter(r => r.type === 'forum_resource')
+            .reduce((n, r) => n + (r.downloads || 0), 0),
+          invites: verify.filter(r => r.invited_by).length,
+          ambassadors: approved.filter(u => u.ambassador).length },
+        orders: { total: orders.length, quoted: orders.filter(o => o.status === 'quoted').length,
+          paid: paid.length,
+          delivered: orders.filter(o => ['delivered','unlocked','accepted'].includes(o.status)).length,
+          refunded: orders.filter(o => o.status === 'refunded').length,
+          cancelled: orders.filter(o => o.status === 'cancelled').length,
+          revenue_yuan: Math.round(revenue * 100) / 100,
+          quoted_yuan: Math.round(quotedAmt * 100) / 100,
+          avg_order_yuan: paid.length ? Math.round(revenue / paid.length * 100) / 100 : 0,
+          by_service: by(orders, o => o.service_type),
+          coupon_off_yuan: couponOff, points_liability: pointsLiab,
+          points_liability_yuan: Math.round(pointsLiab) / 100,
+          earnings_pending_points: earnPend },
+        funnel: { ...funnel, rates_pct: {
+          visit_to_register: rate(funnel.registered || 0, funnel.visits),
+          register_to_verify: rate(funnel.verified, funnel.registered || 0),
+          verify_to_order: rate(funnel.ordered, funnel.verified),
+          order_to_paid: rate(funnel.paid, funnel.ordered) } },
+        alerts: { pending_verify: verify.filter(r => r.status === 'pending').length,
+          reports: rows.filter(r => r.type === 'forum_report').length,
+          complaints: rows.filter(r => r.type === 'complaint').length,
+          frozen: verify.filter(r => r.status === 'frozen').length,
+          login_fail_accounts: loginFails.size } });
     }
     if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
       if (rateLimited(req, 6, 'amb-apply')) return send(req, res, 429, { ok: false, detail: '太频繁' });
