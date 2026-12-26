@@ -29,7 +29,7 @@ async function getProfile(email) {
   } catch (e) { return {}; }
 }
 async function saveProfile(email, p) {
-  await saveReview({ review_id: 'profile-' + sha(email).slice(0, 24), order_id: 'profile', approved: false,
+  await saveReview({ review_id: 'profile-' + sha(email).slice(0, 24), order_id: 'profile-' + sha(email).slice(0, 24), approved: false,
     type: 'user_profile', email, nickname: p.nickname || '', title: p.title || '',
     signature: p.signature || '', avatar: p.avatar || '', updatedAt: now() });
 }
@@ -675,7 +675,7 @@ const FORUM_STICKERS = { laugh:'😂', cry:'😭', love:'😍', cool:'😎', thi
 function forumPublic(r, replyCount, slim) {
   return { post_id: r.post_id || r.review_id, review_id: r.review_id, scope: r.scope, title: r.title || '', text: r.text || '',
     nickname: r.anonymous ? '匿名同学' : r.nickname, school: r.school, category: r.category || '交流', anonymous: Boolean(r.anonymous),
-    author_id: r.anonymous ? null : (r.author_id || null), verified: Boolean(r.verified),
+    author_id: r.anonymous ? null : (r.author_id || null), author_avatar: r.anonymous ? null : (r.author_avatar || null), verified: Boolean(r.verified),
     identity_type: r.identity_type || 'student_undergrad',
     badge: r.anonymous ? '匿名' : (r.badge || null), ad: Boolean(r.ad),
     sticker: r.sticker && FORUM_STICKERS[r.sticker] ? r.sticker : null,
@@ -1276,7 +1276,7 @@ async function forumMentions(text, from, postId) {
    同一图片哈希跨账号复用拒绝; 同校担保只作参考, 永不单独自动通过。 */
 const PROOF_TYPES = ['学生证', '校园卡', '录取通知书', '在读证明', '学籍证明截图', '教务或一卡通截图', '图书馆证', '教职工工牌', '在职证明', '毕业证', '学位证', '营业执照'];
 function parseProofImage(v) {
-  const m = String(v || '').match(/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
+  const m = String(v || '').match(/^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/);
   if (!m || m[2].length % 4 !== 0 || m[2].length > 700000) return null;
   let buf; try { buf = Buffer.from(m[2], 'base64'); } catch (e) { return null; }
   if (buf.length < 100 || buf.length > 550000) return null;
@@ -1446,7 +1446,7 @@ function hammingHex(a, b) {
    只存结论不存全文; 不可用则无信号走人工清单。 */
 async function ocrProof(imageData, school, cardLast4) {
   const cmd = process.env.OCR_CMD || 'tesseract';
-  const m = String(imageData || '').match(/^data:image\/(png|jpeg|webp);base64,(.+)$/);
+  const m = String(imageData || '').match(/^data:image\/(png|jpeg|webp|gif);base64,(.+)$/);
   if (!m) return null;
   const fs = require('fs'), os = require('os'), path = require('path');
   const { execFile } = require('child_process');
@@ -1604,7 +1604,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -1830,8 +1830,8 @@ const server = http.createServer(async (req, res) => {
         if (input.avatar !== undefined) {
           const av = String(input.avatar || '');
           const okAv = av === '' || /^color:(gold|teal|violet|rose|blue|green)$/.test(av) ||
-            (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(av) && av.length <= 180000);
-          if (!okAv) return send(req, res, 422, { ok: false, detail: '头像格式不对，换一张小图再试' });
+            (/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(av) && av.length <= 180000);
+          if (!okAv) return send(req, res, 422, { ok: false, detail: '头像格式不对：请选JPG/PNG/WebP/GIF照片，HEIC原图请先截图再上传' });
           p.avatar = av;
         }
         if (roleOf(email) !== 'admin' && PROFILE_RESERVED.some(w =>
@@ -2459,7 +2459,8 @@ const server = http.createServer(async (req, res) => {
         if (f.error) return send(req, res, 422, { ok: false, detail: f.error });
         const pid = 'FP-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
         const email = await authUser(req);
-        const r = Object.assign({ review_id: pid, post_id: pid, order_id: pid, type: 'forum_post', scope, category,
+        const prof = email ? await getProfile(email) : {};
+        const r = Object.assign({ review_id: pid, author_avatar: prof.avatar && prof.avatar.startsWith('data:image/') ? prof.avatar : null, post_id: pid, order_id: pid, type: 'forum_post', scope, category,
           nickname, school, title, lan_key: lanKey(req), user_email: email || null,
           author_id: idn.verify_id, verified: true, identity_type: identityOf(idn), badge: identityBadge(idn),
           ad: identityOf(idn) === 'merchant', anonymous: Boolean(input.anonymous), views: 0, liked_by: [], pinned: false, essence: false,
@@ -2506,7 +2507,8 @@ const server = http.createServer(async (req, res) => {
         if (post.scope === 'lan' && post.lan_key !== lanKey(req))
           return send(req, res, 403, { ok: false, detail: '同网局域版块只有同校园网能回复' });
         const rid = 'FR-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
-        const r = Object.assign({ review_id: rid, post_id: pid, order_id: rid, type: 'forum_reply', scope: post.scope,
+        const rEmail = await authUser(req); const rProf = rEmail ? await getProfile(rEmail) : {};
+        const r = Object.assign({ review_id: rid, author_avatar: rProf.avatar && rProf.avatar.startsWith('data:image/') ? rProf.avatar : null, post_id: pid, order_id: rid, type: 'forum_reply', scope: post.scope,
           nickname, school, title: '', lan_key: lanKey(req),
           author_id: idn.verify_id, verified: true,
           rating: 0, approved: true, status: 'open', createdAt: now() }, f);
@@ -3236,6 +3238,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
           return send(req, res, 422, { ok:false, detail:'链接填 https 开头或站内路径' });
         if (forumBad(title+desc)) return send(req, res, 422, { ok:false, detail:'内容含不允许发布的信息' });
         const rid = 'FR-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const rEmail = await authUser(req); const rProf = rEmail ? await getProfile(rEmail) : {};
         const r = { review_id:rid, order_id:rid, resource_id:rid, type:'forum_resource', author_id:idn.verify_id,
           nickname:idn.nickname, school:idn.school, title, cat, subject, desc, link, cost,
           downloads:0, liked_by:[], rating:0, approved:true, status:'open', createdAt:now() };
