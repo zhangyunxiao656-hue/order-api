@@ -1461,6 +1461,57 @@ async function forumMentions(text, from, postId) {
   for (const u of rows.filter(r => r.type === 'forum_verify' && r.status === 'approved' && names.includes(r.nickname)))
     await forumNotice(u.verify_id, from, 'mention', postId, text);
 }
+
+/* ---- 交友层 forum-friends-v1: 好友/关注/拉黑/主页/动态 (Discord Pending + 小红书主页 + 贴吧等级) ---- */
+function friendPairId(a, b) { return 'FF-' + sha([a, b].sort().join('|')).slice(0, 24); }
+function followId(a, b) { return 'FW-' + sha(a + '>' + b).slice(0, 24); }
+function blockId(a, b) { return 'FB-' + sha(a + '!' + b).slice(0, 24); }
+function approvedUsers(rows) { return rows.filter(r => r.type === 'forum_verify' && r.status === 'approved'); }
+function userById(rows, id) { return approvedUsers(rows).find(r => r.verify_id === id) || null; }
+function friendRow(rows, a, b) { return rows.find(r => r.type === 'forum_friend' && r.review_id === friendPairId(a, b)) || null; }
+function isBlocked(rows, a, b) { return rows.some(r => r.type === 'forum_block' && r.active &&
+  ((r.from_id === a && r.to_id === b) || (r.from_id === b && r.to_id === a))); }
+function relationOf(rows, meId, otherId) {
+  if (!meId) return 'none';
+  if (meId === otherId) return 'self';
+  if (rows.some(r => r.type === 'forum_block' && r.active && r.from_id === meId && r.to_id === otherId)) return 'blocked';
+  const f = friendRow(rows, meId, otherId);
+  if (!f || f.status === 'rejected' || f.status === 'removed') return 'none';
+  if (f.status === 'accepted') return 'friend';
+  return f.from_id === meId ? 'outgoing' : 'incoming';
+}
+function friendIdsOf(rows, id) {
+  return rows.filter(r => r.type === 'forum_friend' && r.status === 'accepted' &&
+    (r.from_id === id || r.to_id === id)).map(r => r.from_id === id ? r.to_id : r.from_id);
+}
+function userCard(rows, u, me) {
+  const mine = rows.filter(r => r.author_id === u.verify_id && r.approved && !r.anonymous);
+  const lv = forumLevel(rows, u.verify_id);
+  const last = mine.map(r => r.createdAt || '').sort().pop() || u.createdAt || '';
+  return { user_id: u.verify_id, nickname: u.nickname, school: u.school, verified: true,
+    badge: identityBadge(u), identity_type: identityOf(u), identity_label: IDENTITY[identityOf(u)].label,
+    bio: u.bio || '', tags: u.profile_tags || [], avatar: u.avatar || null,
+    level: lv.level, level_title: lv.title, points: lv.points,
+    posts: mine.filter(r => r.type === 'forum_post').length,
+    replies: mine.filter(r => r.type === 'forum_reply').length,
+    resources: mine.filter(r => r.type === 'forum_resource').length,
+    moments: mine.filter(r => r.type === 'forum_moment').length,
+    friends: friendIdsOf(rows, u.verify_id).length,
+    followers: rows.filter(r => r.type === 'forum_follow' && r.active && r.to_id === u.verify_id).length,
+    following: rows.filter(r => r.type === 'forum_follow' && r.active && r.from_id === u.verify_id).length,
+    relation: relationOf(rows, me && me.verify_id, u.verify_id),
+    following_them: Boolean(me && rows.some(r => r.type === 'forum_follow' && r.active &&
+      r.from_id === me.verify_id && r.to_id === u.verify_id)),
+    same_school: Boolean(me && me.school && me.school === u.school),
+    last_active_at: last, joined_at: u.createdAt || '' };
+}
+function momentPublic(r, meId) {
+  return { moment_id: r.review_id, author_id: r.author_id, nickname: r.nickname, school: r.school,
+    text: r.text || '', sticker: r.sticker && FORUM_STICKERS[r.sticker] ? r.sticker : null,
+    likes: (r.liked_by || []).length, liked: Boolean(meId && (r.liked_by || []).includes(meId)),
+    createdAt: r.createdAt };
+}
+
 /* ---- 凭证人工审核 + 多方核验单 ----
    凭证类型多选其一上传图片; 服务端验类型/魔数/大小, 只给管理员看,
    审核通过或拒绝后自动删除图片本体, 只留哈希/类型/尾号/结论。
@@ -1777,7 +1828,9 @@ const server = http.createServer(async (req, res) => {
       const rl = (limit, bucket) => rateLimited(req, limit, bucket);
       const tooFast = () => send(req, res, 429, { ok: false, detail: '太频繁，请稍后再试' });
       if (path.startsWith('/api/')) {
-        if (req.method === 'GET' && /^\/api\/forum\/(posts|users|groups|schools|school-profiles|resources|learn|top10|leaderboards|levels|activities|activity|verify\/schools)$/.test(path) && rl(300, 'read-list')) return tooFast();
+        if (req.method === 'GET' && /^\/api\/forum\/(posts|users|groups|schools|school-profiles|resources|learn|top10|leaderboards|levels|activities|activity|discover|feed|verify\/schools)$/.test(path) && rl(300, 'read-list')) return tooFast();
+        if (req.method === 'GET' && /^\/api\/forum\/(friends|profile\/[^/]+)$/.test(path) && rl(180, 'read-social')) return tooFast();
+        if (req.method === 'POST' && /^\/api\/forum\/(friends\/(respond|remove|block)|follow|profile|moments\/[^/]+\/like)$/.test(path) && rl(60, 'social-write')) return tooFast();
         if (req.method === 'GET' && /^\/api\/forum\/posts\/[^/]+$/.test(path) && rl(300, 'read-post')) return tooFast();
         if (req.method === 'GET' && /^\/api\/(forum\/(me|wallet|notices|dm|bookmarks|invite|trial|verify\/status|stickers)|auth\/me)$/.test(path) && rl(180, 'read-me')) return tooFast();
         if (req.method === 'GET' && /^\/api\/forum\/(dm|groups)\/[^/]+/.test(path) && rl(180, 'read-msg')) return tooFast();
@@ -1800,7 +1853,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','perf-gzip-cache-v1','body-413-v1'], time: now() });
+        features: ['p0-trust-v1','auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','perf-gzip-cache-v1','body-413-v1','forum-friends-v1','forum-profile-v1','forum-feed-v1','forum-follow-v1'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -1814,11 +1867,21 @@ const server = http.createServer(async (req, res) => {
       if (!isAdmin(req)) return denyAdmin(req, res);
       return send(req, res, 200, { ok: true, events: adminAudit.slice(0, 100) });
     }
+    if (req.method === 'GET' && path === '/api/admin/search') {
+      if (!isAdmin(req)) return denyAdmin(req, res);
+      const q = clean(url.searchParams.get('q'), 100).toLowerCase(); if (!q) return send(req,res,400,{ok:false,detail:'q required'});
+      const all = await listOrders(); const reviews = await listReviews(false).catch(()=>[]);
+      const hit = (...v)=>v.some(x=>String(x||'').toLowerCase().includes(q));
+      return send(req,res,200,{ok:true,
+        orders: all.filter(o=>hit(o.order_id,o.contact,o.service_type,o.school,o.subject)).slice(0,50).map(o=>({order_id:o.order_id,status:o.status,status_label:LABELS[o.status]||o.status,service_type:o.service_type,school:o.school||null})),
+        posts: reviews.filter(r=>r.type==='forum_post'&&hit(r.id,r.title,r.text,r.school,r.nick)).slice(0,50).map(r=>({id:r.id,title:r.title||'',school:r.school||null})),
+        complaints: reviews.filter(r=>r.type==='complaint'&&hit(r.id,r.text,r.contact)).slice(0,50).map(r=>({id:r.id,text:String(r.text||'').slice(0,120)}))});
+    }
     if (req.method === 'GET' && path === '/api/admin/recon') {
       if (!isAdmin(req)) return denyAdmin(req, res);
       const rows=(await listReviews(false)).filter(r=>r.type==='pay_recon');
       const kinds={}; rows.forEach(r=>kinds[r.kind]=(kinds[r.kind]||0)+1);
-      return send(req,res,200,{ok:true,count:rows.length,kinds,queue:rows.slice(0,100),webhook_queue:webhookQueue.slice(0,50)});
+      const queues={pending_match:rows.filter(r=>['paid_unmatched','no_match'].includes(r.kind)).length,amount_mismatch:rows.filter(r=>r.kind==='amount_mismatch').length,late_paid:rows.filter(r=>r.kind==='late_paid').length,duplicate:rows.filter(r=>r.kind==='duplicate').length,notify_failed:webhookQueue.filter(w=>w.status==='failed').length};return send(req,res,200,{ok:true,count:rows.length,kinds,queues,queue:rows.slice(0,100),webhook_queue:webhookQueue.slice(0,50)});
     }
     if (req.method === 'POST' && path === '/api/admin/recon/retry') {
       if (!isAdmin(req)) return denyAdmin(req, res);
@@ -2423,11 +2486,13 @@ const server = http.createServer(async (req, res) => {
     /* ---- forum users / groups / dm ---- */
     if (req.method === 'GET' && path === '/api/forum/users') {
       const me = await forumIdentity(req, null);
-      const rows = (await forumAllRows()).filter(r => r.type === 'forum_verify' && r.status === 'approved');
-      return send(req, res, 200, { ok: true, users: rows
-        .filter(r => !me || r.verify_id !== me.verify_id)
-        .map(r => ({ user_id: r.verify_id, nickname: r.nickname, school: r.school, verified: true }))
-        .slice(0, 200) });
+      const rows = await forumAllRows();
+      const q = clean(url.searchParams.get('q'), 60).toLowerCase();
+      let users = approvedUsers(rows).filter(r => !me || r.verify_id !== me.verify_id);
+      if (q) users = users.filter(u => (u.nickname + ' ' + u.school).toLowerCase().includes(q));
+      return send(req, res, 200, { ok: true, users: users
+        .map(r => userCard(rows, r, me && me.status === 'approved' ? me : null))
+        .filter(c => c.relation !== 'blocked').slice(0, 200) });
     }
     if (req.method === 'GET' && path === '/api/forum/groups') {
       const me = await forumIdentity(req, null);
@@ -2549,6 +2614,8 @@ const server = http.createServer(async (req, res) => {
         const rows = await forumAllRows();
         const peer = rows.find(r => r.type === 'forum_verify' && r.verify_id === peerId && r.status === 'approved');
         if (!peer) return send(req, res, 404, { ok: false, detail: '对方不存在或未认证' });
+        if (isBlocked(rows, idn.verify_id, peerId))
+          return send(req, res, 403, { ok: false, detail: '无法给对方发私聊' });
         const f = forumMsgFields(input, 2000);
         if (f.error) return send(req, res, 422, { ok: false, detail: f.error });
         const mid = 'FD-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
@@ -2558,6 +2625,258 @@ const server = http.createServer(async (req, res) => {
           rating: 0, approved: true, status: 'open', createdAt: now() }, f);
         await saveReview(m);
         return send(req, res, 201, { ok: true, message: Object.assign(forumMsgPublic(m), { mine: true }) });
+      });
+    }
+
+    /* ---- 交友: 好友/关注/发现/主页/动态 ---- */
+    if (req.method === 'GET' && path === '/api/forum/friends') {
+      const idn = await requireVerified(req, res, null); if (!idn) return;
+      const rows = await forumAllRows();
+      const card = id => { const u = userById(rows, id); return u ? userCard(rows, u, idn) : null; };
+      const fr = rows.filter(r => r.type === 'forum_friend' &&
+        (r.from_id === idn.verify_id || r.to_id === idn.verify_id));
+      const withMsg = (r, other) => Object.assign(card(other) || { user_id: other, nickname: '已注销', school: '' },
+        { request_message: r.message || '', requested_at: r.createdAt, updated_at: r.updatedAt || r.createdAt });
+      const friends = fr.filter(r => r.status === 'accepted')
+        .map(r => withMsg(r, r.from_id === idn.verify_id ? r.to_id : r.from_id)).filter(Boolean);
+      const incoming = fr.filter(r => r.status === 'pending' && r.to_id === idn.verify_id)
+        .map(r => withMsg(r, r.from_id));
+      const outgoing = fr.filter(r => r.status === 'pending' && r.from_id === idn.verify_id)
+        .map(r => withMsg(r, r.to_id));
+      const blocked = rows.filter(r => r.type === 'forum_block' && r.active && r.from_id === idn.verify_id)
+        .map(r => card(r.to_id)).filter(Boolean);
+      const following = rows.filter(r => r.type === 'forum_follow' && r.active && r.from_id === idn.verify_id)
+        .map(r => card(r.to_id)).filter(Boolean);
+      const followers = rows.filter(r => r.type === 'forum_follow' && r.active && r.to_id === idn.verify_id)
+        .map(r => card(r.from_id)).filter(Boolean);
+      return send(req, res, 200, { ok: true, friends, incoming, outgoing, blocked, following, followers,
+        counts: { friends: friends.length, incoming: incoming.length, outgoing: outgoing.length,
+          blocked: blocked.length, following: following.length, followers: followers.length } });
+    }
+    if (req.method === 'POST' && path === '/api/forum/friends/request') {
+      if (rateLimited(req, 20, 'forum-friend-req')) return send(req, res, 429, { ok: false, detail: '加好友太频繁，稍等一下' });
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        if (!identityPerm(idn, 'dm')) return send(req, res, 403, { ok: false, detail: IDENTITY[identityOf(idn)].label + '不能加好友' });
+        const toId = clean(input.to_id, 60), message = clean(input.message, 120);
+        if (!toId || toId === idn.verify_id) return send(req, res, 422, { ok: false, detail: '不能加自己为好友' });
+        if (message && forumBad(message)) return send(req, res, 422, { ok: false, detail: '验证消息含不允许发布的信息' });
+        const rows = await forumAllRows();
+        const peer = userById(rows, toId);
+        if (!peer) return send(req, res, 404, { ok: false, detail: '对方不存在或未认证' });
+        if (isBlocked(rows, idn.verify_id, toId))
+          return send(req, res, 403, { ok: false, detail: '无法向对方发送好友申请' });
+        const policy = peer.friend_policy || 'everyone';
+        if (policy === 'none') return send(req, res, 403, { ok: false, detail: '对方已关闭好友申请' });
+        if (policy === 'same_school' && peer.school !== idn.school)
+          return send(req, res, 403, { ok: false, detail: '对方只接受同校好友申请' });
+        const today = rows.filter(r => r.type === 'forum_friend' && r.from_id === idn.verify_id &&
+          String(r.createdAt || '').slice(0, 10) === now().slice(0, 10)).length;
+        if (today >= 30) return send(req, res, 429, { ok: false, detail: '今天好友申请已达上限' });
+        const exist = friendRow(rows, idn.verify_id, toId);
+        if (exist && exist.status === 'accepted')
+          return send(req, res, 200, { ok: true, relation: 'friend', detail: '你们已经是好友了' });
+        if (exist && exist.status === 'pending' && exist.from_id === idn.verify_id)
+          return send(req, res, 200, { ok: true, relation: 'outgoing', detail: '好友申请已发送，等对方通过' });
+        if (exist && exist.status === 'pending' && exist.from_id === toId) {
+          exist.status = 'accepted'; exist.updatedAt = now(); await saveReview(exist);
+          await forumNotice(toId, idn, 'friend_accept', null, '通过了你的好友申请');
+          return send(req, res, 200, { ok: true, relation: 'friend', detail: '对方也申请了你，已自动成为好友' });
+        }
+        const row = { review_id: friendPairId(idn.verify_id, toId),
+          order_id: friendPairId(idn.verify_id, toId), type: 'forum_friend',
+          from_id: idn.verify_id, to_id: toId, status: 'pending', message,
+          rating: 0, approved: false, createdAt: now(), updatedAt: now() };
+        await saveReview(row);
+        await forumNotice(toId, idn, 'friend_request', null, message || '想加你为好友');
+        return send(req, res, 201, { ok: true, relation: 'outgoing', detail: '好友申请已发送' });
+      });
+    }
+    if (req.method === 'POST' && path === '/api/forum/friends/respond') {
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        const fromId = clean(input.from_id, 60);
+        const action = input.action === 'accept' ? 'accept' : input.action === 'reject' ? 'reject' : '';
+        if (!fromId || !action) return send(req, res, 422, { ok: false, detail: '参数不对' });
+        const rows = await forumAllRows();
+        const row = friendRow(rows, idn.verify_id, fromId);
+        if (!row || row.status !== 'pending' || row.to_id !== idn.verify_id)
+          return send(req, res, 404, { ok: false, detail: '这条好友申请不存在或已处理' });
+        row.status = action === 'accept' ? 'accepted' : 'rejected'; row.updatedAt = now();
+        await saveReview(row);
+        if (action === 'accept') await forumNotice(fromId, idn, 'friend_accept', null, '通过了你的好友申请，现在可以私聊了');
+        return send(req, res, 200, { ok: true, relation: action === 'accept' ? 'friend' : 'none',
+          detail: action === 'accept' ? '已成为好友' : '已拒绝好友申请' });
+      });
+    }
+    if (req.method === 'POST' && path === '/api/forum/friends/remove') {
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        const other = clean(input.user_id, 60);
+        const rows = await forumAllRows();
+        const row = other && friendRow(rows, idn.verify_id, other);
+        if (!row || (row.status !== 'accepted' && row.status !== 'pending'))
+          return send(req, res, 404, { ok: false, detail: '好友关系不存在' });
+        row.status = 'removed'; row.updatedAt = now(); await saveReview(row);
+        return send(req, res, 200, { ok: true, relation: 'none', detail: '已删除好友' });
+      });
+    }
+    if (req.method === 'POST' && path === '/api/forum/friends/block') {
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        const other = clean(input.user_id, 60);
+        if (!other || other === idn.verify_id) return send(req, res, 422, { ok: false, detail: '不能拉黑自己' });
+        const rows = await forumAllRows();
+        if (!userById(rows, other)) return send(req, res, 404, { ok: false, detail: '对方不存在或未认证' });
+        const id = blockId(idn.verify_id, other);
+        const exist = rows.find(r => r.type === 'forum_block' && r.review_id === id);
+        const active = exist ? !exist.active : true;
+        await saveReview({ review_id: id, order_id: id, type: 'forum_block',
+          from_id: idn.verify_id, to_id: other, active, rating: 0, approved: false,
+          createdAt: exist ? exist.createdAt : now(), updatedAt: now() });
+        if (active) { const f = friendRow(rows, idn.verify_id, other);
+          if (f && f.status !== 'removed') { f.status = 'removed'; f.updatedAt = now(); await saveReview(f); } }
+        return send(req, res, 200, { ok: true, blocked: active, detail: active ? '已拉黑，对方不能再加你或私聊你' : '已解除拉黑' });
+      });
+    }
+    if (req.method === 'POST' && path === '/api/forum/follow') {
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        const other = clean(input.user_id, 60);
+        if (!other || other === idn.verify_id) return send(req, res, 422, { ok: false, detail: '不能关注自己' });
+        const rows = await forumAllRows();
+        const peer = userById(rows, other);
+        if (!peer) return send(req, res, 404, { ok: false, detail: '对方不存在或未认证' });
+        if (isBlocked(rows, idn.verify_id, other)) return send(req, res, 403, { ok: false, detail: '无法关注对方' });
+        const id = followId(idn.verify_id, other);
+        const exist = rows.find(r => r.type === 'forum_follow' && r.review_id === id);
+        const active = exist ? !exist.active : true;
+        await saveReview({ review_id: id, order_id: id, type: 'forum_follow',
+          from_id: idn.verify_id, to_id: other, active, rating: 0, approved: false,
+          createdAt: exist ? exist.createdAt : now(), updatedAt: now() });
+        if (active) await forumNotice(other, idn, 'follow', null, '关注了你');
+        const followers = rows.filter(r => r.type === 'forum_follow' && r.active && r.to_id === other).length + (active ? 1 : -1);
+        return send(req, res, 200, { ok: true, following: active, followers: Math.max(0, followers),
+          detail: active ? '已关注' : '已取消关注' });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/forum/discover') {
+      const me = await forumIdentity(req, null);
+      const rows = await forumAllRows();
+      const q = clean(url.searchParams.get('q'), 60).toLowerCase();
+      const school = clean(url.searchParams.get('school'), 60);
+      let users = approvedUsers(rows).filter(u => !me || u.verify_id !== me.verify_id)
+        .filter(u => identityOf(u) !== 'official' && identityOf(u) !== 'visitor');
+      if (q) users = users.filter(u => (u.nickname + ' ' + u.school + ' ' + (u.bio || '') + ' ' +
+        (u.profile_tags || []).join(' ')).toLowerCase().includes(q));
+      if (school) users = users.filter(u => u.school === school);
+      const cards = users.map(u => userCard(rows, u, me && me.status === 'approved' ? me : null))
+        .filter(c => c.relation !== 'blocked')
+        .sort((a, b) => (b.same_school - a.same_school) || (b.points - a.points) ||
+          String(b.last_active_at).localeCompare(String(a.last_active_at)));
+      return send(req, res, 200, { ok: true, users: cards.slice(0, 60), total: cards.length,
+        same_school: cards.filter(c => c.same_school).length });
+    }
+    const mProfile = path.match(/^\/api\/forum\/profile\/([^/]+)$/);
+    if (mProfile && req.method === 'GET') {
+      const me = await forumIdentity(req, null);
+      const rows = await forumAllRows();
+      const u = userById(rows, decodeURIComponent(mProfile[1]));
+      if (!u) return send(req, res, 404, { ok: false, detail: '用户不存在或未认证' });
+      const card = userCard(rows, u, me && me.status === 'approved' ? me : null);
+      const replyCount = pid => rows.filter(r => r.type === 'forum_reply' && r.post_id === pid && r.approved).length;
+      const posts = rows.filter(r => r.type === 'forum_post' && r.author_id === u.verify_id &&
+          r.approved && !r.anonymous && r.scope !== 'lan')
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 20)
+        .map(r => forumPublic(r, replyCount(r.post_id), true));
+      const moments = rows.filter(r => r.type === 'forum_moment' && r.author_id === u.verify_id && r.approved)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 20)
+        .map(r => momentPublic(r, me && me.verify_id));
+      const resources = rows.filter(r => r.type === 'forum_resource' && r.author_id === u.verify_id && r.approved)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 10)
+        .map(r => resourcePublic(r, me && me.status === 'approved' ? me : null));
+      const lv = forumLevel(rows, u.verify_id);
+      return send(req, res, 200, { ok: true, profile: Object.assign(card, {
+        level_detail: lv, badges: forumBadges(rows, u).filter(b => b.got),
+        friend_policy: u.friend_policy || 'everyone' }), posts, moments, resources });
+    }
+    if (req.method === 'POST' && path === '/api/forum/profile') {
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        if (input.bio !== undefined) idn.bio = clean(input.bio, 120);
+        if (input.tags !== undefined) idn.profile_tags = (Array.isArray(input.tags) ? input.tags :
+          String(input.tags).split(/[\s,，、]+/)).map(t => clean(t, 12)).filter(Boolean).slice(0, 6);
+        if (input.friend_policy !== undefined)
+          idn.friend_policy = ['everyone', 'same_school', 'none'].includes(input.friend_policy) ? input.friend_policy : 'everyone';
+        if (forumBad((idn.bio || '') + (idn.profile_tags || []).join(' ')))
+          return send(req, res, 422, { ok: false, detail: '简介或标签含不允许发布的信息' });
+        idn.updatedAt = now(); await saveReview(idn);
+        const rows = await forumAllRows();
+        return send(req, res, 200, { ok: true, profile: userCard(rows, idn, idn),
+          friend_policy: idn.friend_policy || 'everyone', detail: '个人主页已更新' });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/forum/feed') {
+      const me = await forumIdentity(req, null);
+      const rows = await forumAllRows();
+      let scope = clean(url.searchParams.get('scope'), 20) || (me ? 'friends' : 'all');
+      if (!['friends', 'following', 'all'].includes(scope)) scope = 'all';
+      let authors = null;
+      if (scope !== 'all') {
+        if (!me || me.status !== 'approved')
+          return send(req, res, 401, { ok: false, need_verify: true, detail: '先完成学校认证才能看好友动态' });
+        authors = new Set([me.verify_id].concat(scope === 'friends' ? friendIdsOf(rows, me.verify_id) :
+          rows.filter(r => r.type === 'forum_follow' && r.active && r.from_id === me.verify_id).map(r => r.to_id)));
+      }
+      const replyCount = pid => rows.filter(r => r.type === 'forum_reply' && r.post_id === pid && r.approved).length;
+      const items = [];
+      for (const r of rows) {
+        if (!r.approved || r.anonymous || !r.author_id) continue;
+        if (authors && !authors.has(r.author_id)) continue;
+        if (r.type === 'forum_moment') items.push(Object.assign({ kind: 'moment' }, momentPublic(r, me && me.verify_id)));
+        else if (r.type === 'forum_post' && r.scope !== 'lan')
+          items.push(Object.assign({ kind: 'post' }, forumPublic(r, replyCount(r.post_id), true)));
+        else if (r.type === 'forum_resource')
+          items.push(Object.assign({ kind: 'resource', createdAt: r.createdAt },
+            resourcePublic(r, me && me.status === 'approved' ? me : null),
+            { author_id: r.author_id, nickname: r.nickname, school: r.school }));
+      }
+      items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+      return send(req, res, 200, { ok: true, scope, items: items.slice(0, 60), total: items.length });
+    }
+    if (req.method === 'POST' && path === '/api/forum/moments') {
+      if (rateLimited(req, 12, 'forum-moment')) return send(req, res, 429, { ok: false, detail: '发动态太频繁' });
+      return readBody(req, res, 65536, async input => {
+        if (!input || typeof input !== 'object' || input.hp) return send(req, res, 400, { ok: false, detail: 'invalid' });
+        const idn = await requireVerified(req, res, input); if (!idn) return;
+        const f = forumMsgFields({ text: clean(input.text, 500), sticker: input.sticker }, 500);
+        if (f.error) return send(req, res, 422, { ok: false, detail: f.error });
+        const mid = 'FMO-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const m = { review_id: mid, order_id: mid, type: 'forum_moment', text: f.text, sticker: f.sticker,
+          nickname: idn.nickname, school: idn.school, author_id: idn.verify_id, verified: true,
+          liked_by: [], rating: 0, approved: true, status: 'open', createdAt: now() };
+        await saveReview(m);
+        return send(req, res, 201, { ok: true, moment: momentPublic(m, idn.verify_id), detail: '动态已发布' });
+      });
+    }
+    const mMomentLike = path.match(/^\/api\/forum\/moments\/([^/]+)\/like$/);
+    if (mMomentLike && req.method === 'POST') {
+      return readBody(req, res, 65536, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const rows = await forumAllRows();
+        const m = rows.find(r => r.type === 'forum_moment' && r.review_id === decodeURIComponent(mMomentLike[1]) && r.approved);
+        if (!m) return send(req, res, 404, { ok: false, detail: '动态不存在' });
+        m.liked_by = m.liked_by || [];
+        const i = m.liked_by.indexOf(idn.verify_id);
+        if (i >= 0) m.liked_by.splice(i, 1); else m.liked_by.push(idn.verify_id);
+        await saveReview(m);
+        return send(req, res, 200, { ok: true, likes: m.liked_by.length, liked: i < 0 });
       });
     }
     /* ---- forum routes ---- */
@@ -2573,6 +2892,13 @@ const server = http.createServer(async (req, res) => {
         user_id: idn ? idn.verify_id : null, stickers: Object.keys(FORUM_STICKERS),
         level: idn ? forumLevel(await forumAllRows(), idn.verify_id) : null,
         bookmarks: idn ? (idn.bookmarks || []) : [], follow_schools: idn ? (idn.follow_schools || []) : [],
+        bio: idn ? (idn.bio || '') : '', profile_tags: idn ? (idn.profile_tags || []) : [],
+        friend_policy: idn ? (idn.friend_policy || 'everyone') : 'everyone',
+        friend_counts: idn ? await (async () => { const fr = await forumAllRows(); return {
+          friends: friendIdsOf(fr, idn.verify_id).length,
+          incoming: fr.filter(r => r.type === 'forum_friend' && r.status === 'pending' && r.to_id === idn.verify_id).length,
+          followers: fr.filter(r => r.type === 'forum_follow' && r.active && r.to_id === idn.verify_id).length,
+          following: fr.filter(r => r.type === 'forum_follow' && r.active && r.from_id === idn.verify_id).length }; })() : null,
         unread_notices: idn ? (await forumAllRows()).filter(r => r.type === 'forum_notice' && r.to_id === idn.verify_id && !r.read).length : 0,
         checkin: idn ? { today: (idn.checkins || []).includes(new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)),
           total: (idn.checkins || []).length } : null });
