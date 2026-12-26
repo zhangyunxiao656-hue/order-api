@@ -545,7 +545,10 @@ async function getFile(fid) {
 async function saveReview(r) {
   reviewsCache = { at: 0, rows: null };
   if (!USE_SB) { const i=mem.reviews.findIndex(x=>x.review_id===r.review_id); if(i>=0)mem.reviews[i]=r; else mem.reviews.push(r); return; }
-  await sbUpsert('shop_reviews', { review_id: r.review_id, order_id: r.order_id, approved: r.approved, data: r }, 'review_id');
+  try { await sbUpsert('shop_reviews', { review_id: r.review_id, order_id: r.order_id, approved: r.approved, data: r }, 'review_id'); }
+  catch (e) { /* shop_reviews.order_id may FK/unique-block forum rows whose order_id is a verify/post id */
+    console.error('saveReview fallback', e && e.message);
+    await sbUpsert('shop_reviews', { review_id: r.review_id, order_id: null, approved: r.approved, data: r }, 'review_id'); }
 }
 async function listReviews(approvedOnly) {
   if (!USE_SB) return mem.reviews.filter(r => !approvedOnly || r.approved);
