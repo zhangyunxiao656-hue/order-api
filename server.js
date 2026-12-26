@@ -710,16 +710,26 @@ function slotReserved(x,t){ if(!x.pay_amount) return false; if(x.status==='quote
 
 /* auto-quote-20261226: 建单即按起步价x档位自动报价, 定金50%带尾数出付款单, 不等人工 */
 const SERVICE_PRICES = { '简历/求职材料':20,'简历制作':20,'翻译/英语':20,'翻译':20,
-  '论文成稿修改与排版':25,'论文成稿':25,'论文辅导与排版':25,'PPT/视频':30,'PPT制作':30,'PPT 制作':30,
+  '论文成稿修改与排版':25,'论文辅导与排版修改与排版':25,'论文成稿':25,'论文辅导与排版':25,'PPT/视频':30,'PPT制作':30,'PPT 制作':30,
   '平面设计':30,'CAD 制图':60,'CAD制图':60,'视频制作':60,'电路/PCB制作':80,
   '电路 / PCB 制作':80,'网站制作':100,'3D 建模':100,'3D建模':100,
   'Unity 制作':120,'Unity制作':120,'虚幻引擎 (UE) 制作':150,'UE 制作':150,'UE制作':150 };
 function tierMult(tier){ const s=String(tier||'');
   if(/×\s*2(\.0)?/.test(s)||/x\s*2(\.0)?/i.test(s)) return 2;
   if(/×\s*1\.5/.test(s)||/x\s*1\.5/i.test(s)) return 1.5; return 1; }
+function serviceBasePrice(o){
+  const st=String((o&&o.service_type)||'').trim();
+  if(SERVICE_PRICES[st]) return SERVICE_PRICES[st];
+  const hay=(st+' '+String((o&&o.type)||'')+' '+String((o&&o.subject)||'')).toLowerCase();
+  const kw=[[/论文|paper/,25],[/简历|求职|resume/,20],[/翻译|英语|translation/,20],
+    [/ppt|演示/,30],[/平面|海报|设计/,30],[/cad|制图/,60],[/视频|剪辑/,60],
+    [/电路|pcb/,80],[/网站|小程序|web/,100],[/3d|建模/,100],[/unity/,120],[/ue|虚幻|unreal/,150]];
+  for(const [re,price] of kw) if(re.test(hay)) return price;
+  return 25; /* 未知服务也立即出码待付款, 按最低档定金, 后续人工核对多退少补, 绝不卡待问清 */
+}
 async function autoQuoteOrder(o, allHint){
   if(!o || o.status!=='pending_clarify') return false;
-  const base = SERVICE_PRICES[String(o.service_type||'').trim()];
+  const base = serviceBasePrice(o);
   if(!base) return false;
   const total = Math.round(base*tierMult(o.tier)*100)/100;
   const deposit = Math.round(total*50)/100;
@@ -1853,7 +1863,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['p0-trust-v1','auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','perf-gzip-cache-v1','body-413-v1','forum-friends-v1','forum-profile-v1','forum-feed-v1','forum-follow-v1'], time: now() });
+        features: ['p0-trust-v1','auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','auto-quote-v2-instant-pay','perf-gzip-cache-v1','body-413-v1','forum-friends-v1','forum-profile-v1','forum-feed-v1','forum-follow-v1'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
