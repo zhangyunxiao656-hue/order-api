@@ -242,7 +242,31 @@ async function dropSession(req) {
   if (!USE_SB) { mem.sessions.delete(sha(t)); return; }
   await sb('shop_sessions?token_hash=eq.' + sha(t), { method: 'DELETE' }).catch(() => {});
 }
-function isAdmin(req) { return Boolean(ADMIN) && safeEq(req.headers['x-admin-token'] || '', ADMIN); }
+function isAdminToken(req) { return Boolean(ADMIN) && safeEq(req.headers['x-admin-token'] || '', ADMIN); }
+function isAdmin(req) { return isAdminToken(req) || Boolean(req._adminSession); }
+const adminAudit = [];
+function auditAdmin(req, result) {
+  const e = { at: now(), method: req.method, path: String(req.url || '').split('?')[0],
+    via: req._adminSession ? 'session' : (req.headers['x-admin-token'] ? 'token' : 'none'),
+    email: req._adminEmail || null, result };
+  adminAudit.unshift(e); if (adminAudit.length > 200) adminAudit.pop();
+  console.log('admin-audit', JSON.stringify(e));
+}
+/* 管理员登录合并：登录会话邮箱在 ADMIN_EMAILS 内即 role=admin，自动有后台权限，不再手填令牌。
+   令牌保留作备用通道。逐接口仍走 isAdmin/denyAdmin，不靠前端隐藏。 */
+async function resolveAdminSession(req) {
+  if (req._adminResolved) return;
+  req._adminResolved = true;
+  if (!req.headers.authorization) return;
+  const email = await authUser(req);
+  req._authEmail = email || null;
+  if (email && roleOf(email) === 'admin') { req._adminSession = true; req._adminEmail = email; }
+}
+function denyAdmin(req, res) {
+  auditAdmin(req, req._authEmail ? 'forbidden' : 'unauthorized');
+  if (req._authEmail) return send(req, res, 403, { ok: false, detail: '当前账号无管理员权限' });
+  return send(req, res, 401, { ok: false, detail: '未登录或令牌不对，请先登录管理员账号' });
+}
 async function dropAllSessions(email) {
   if (!USE_SB) { for (const [k, v] of mem.sessions) if (v.email === email) mem.sessions.delete(k); return; }
   await sb('shop_sessions?email=eq.' + encodeURIComponent(email), { method: 'DELETE' }).catch(() => {});
@@ -1544,6 +1568,10 @@ const server = http.createServer(async (req, res) => {
   const path = url.pathname;
   try {
     if (req.method === 'OPTIONS') { cors(req, res); res.writeHead(204); return res.end(); }
+    if (path.startsWith('/api/admin') || path.startsWith('/api/orders') || path.startsWith('/api/pay/'))
+      await resolveAdminSession(req);
+    if ((path.startsWith('/api/admin') || path.startsWith('/api/orders')) && isAdmin(req) && req.method !== 'OPTIONS')
+      auditAdmin(req, 'ok');
     /* security-hardening-v2: wrong-secret brute force + scrape/abuse limits.
        Limits are per-IP per-minute and generous for campus NAT sharing one exit. */
     if (req.headers['x-admin-token'] && !isAdmin(req)) {
@@ -1572,11 +1600,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && (path === '/health' || path === '/api/health')) {
       return send(req, res, 200, { ok: true, status: 'ok', service: 'order-api',
-        db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
+        db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN || ADMIN_EMAILS.length), sign: Boolean(SIGN_SECRET),
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -1586,9 +1614,13 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, { ok: true, reviews: rows.filter(r => !r.type).map(r => ({ rating: r.rating, text: r.text,
         service_type: r.service_type, at: r.createdAt })) });
     }
+    if (req.method === 'GET' && path === '/api/admin/audit-log') {
+      if (!isAdmin(req)) return denyAdmin(req, res);
+      return send(req, res, 200, { ok: true, events: adminAudit.slice(0, 100) });
+    }
     if (req.method === 'GET' && (path === '/api/admin/pay-events' || path === '/api/pay/events')) {
       const okAuth = isAdmin(req) || (NOTIFY_SECRET && safeEq(req.headers['x-notify-secret'] || '', NOTIFY_SECRET));
-      if (!okAuth) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!okAuth) return denyAdmin(req, res);
       const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 20));
       return send(req, res, 200, { ok: true, count: payEvents.length, events: payEvents.slice(0, limit) });
     }
@@ -1843,12 +1875,12 @@ const server = http.createServer(async (req, res) => {
       }));
     }
     if (req.method === 'GET' && path === '/api/orders') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const orders = await listOrders();
       return send(req, res, 200, { ok: true, orders: orders.map(o => publicOrder(o, true)) });
     }
     if (req.method === 'GET' && path === '/api/admin/export.csv') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const orders = await listOrders();
       const esc = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
       const csv = 'order_id,status,subject,service_type,contact,user_email,quote_amount,pay_amount,createdAt\n' +
@@ -2118,7 +2150,7 @@ const server = http.createServer(async (req, res) => {
           : '未通过：' + (idn.reject_reason || '请补材料重新提交') });
     }
     if (req.method === 'GET' && path === '/api/admin/forum/verifications') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = (await forumAllRows()).filter(r => r.type === 'forum_verify')
         .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
       const allRows = await forumAllRows();
@@ -2138,7 +2170,7 @@ const server = http.createServer(async (req, res) => {
     }
     const mVerifyProof = path.match(/^\/api\/admin\/forum\/verifications\/([^/]+)\/proof$/);
     if (req.method === 'GET' && mVerifyProof) {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await forumAllRows();
       const r = rows.find(x => x.type === 'forum_verify' && x.verify_id === decodeURIComponent(mVerifyProof[1]));
       if (!r || !r.proof_image) return send(req, res, 404, { ok: false, detail: '凭证图不存在或已删除' });
@@ -2147,7 +2179,7 @@ const server = http.createServer(async (req, res) => {
     }
     const mVerifyReview = path.match(/^\/api\/admin\/forum\/verifications\/([^/]+)\/(approve|reject|freeze)$/);
     if (req.method === 'POST' && mVerifyReview) {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       return readBody(req, res, 65536, async input => {
         const rows = await forumAllRows();
         const r = rows.find(x => x.type === 'forum_verify' && x.verify_id === decodeURIComponent(mVerifyReview[1]));
@@ -2720,7 +2752,7 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, { ok: true, faq: hit.map(x => ({ q: x[0], a: x[1] })) });
     }
     if (req.method === 'GET' && path === '/api/admin/anti-cheat') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await forumAllRows();
       const users = rows.filter(r => r.type === 'forum_verify');
       const byDevice = {}, byProof = {};
@@ -2801,7 +2833,7 @@ const server = http.createServer(async (req, res) => {
           (!school || r.school === school)).length });
     }
     if (req.method === 'GET' && path === '/api/admin/risk-daily') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await forumAllRows();
       const today = now().slice(0, 10);
       const t = rows.filter(r => String(r.createdAt || '').slice(0, 10) === today);
@@ -2814,7 +2846,7 @@ const server = http.createServer(async (req, res) => {
         frozen: rows.filter(r => r.type === 'forum_verify' && r.status === 'frozen').length });
     }
     if (req.method === 'GET' && path === '/api/admin/export-dashboard.csv') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await forumAllRows();
       const orders = await listOrders(() => true).catch(() => []);
       const lines = ['metric,value',
@@ -2840,7 +2872,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
     if (req.method === 'GET' && path === '/api/admin/dashboard') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await forumAllRows();
       const orders = await listOrders(() => true).catch(() => []);
       let regUsers = null, regTrend = null;
@@ -2993,7 +3025,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
           '最佳回复+15分', '活动组织与优质帖由管理员奖励积分'] });
     }
     if (req.method === 'GET' && path === '/api/admin/ambassadors') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await forumAllRows();
       return send(req, res, 200, { ok: true,
         applies: rows.filter(r => r.type === 'forum_ambassador_apply')
@@ -3008,7 +3040,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
     }
     const mAmbReview = path.match(/^\/api\/admin\/ambassadors\/([^/]+)\/(approve|reject|revoke)$/);
     if (req.method === 'POST' && mAmbReview) {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await forumAllRows();
       const app = rows.find(r => r.type === 'forum_ambassador_apply' &&
         r.review_id === decodeURIComponent(mAmbReview[1]));
@@ -3027,7 +3059,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
         ambassador: Boolean(user.ambassador), badge: identityBadge(user) });
     }
     if (req.method === 'GET' && path === '/api/admin/earnings') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await forumAllRows();
       const users = rows.filter(r => r.type === 'forum_verify' && (r.earnings || []).length);
       return send(req, res, 200, { ok: true,
@@ -3058,13 +3090,13 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
       return send(req, res, 200, { ok: true, posts: posts.map(r => forumPublic(r, reps.filter(x => x.post_id === r.post_id).length, true)) });
     }
     if (req.method === 'GET' && path === '/api/admin/forum/reports') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = (await forumAllRows()).filter(r => r.type === 'forum_report');
       return send(req, res, 200, { ok: true, reports: rows.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))) });
     }
     const mForumPin = path.match(/^\/api\/admin\/forum\/([^/]+)\/(pin|essence)$/);
     if (req.method === 'POST' && mForumPin) {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await forumRows();
       const r = rows.find(x => x.post_id === decodeURIComponent(mForumPin[1]) && x.type === 'forum_post');
       if (!r) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
@@ -3074,7 +3106,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
     }
     const mForumHide = path.match(/^\/api\/admin\/forum\/([^/]+)\/hide$/);
     if (req.method === 'POST' && mForumHide) {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await listReviews(false);
       const r = rows.find(x => x.review_id === decodeURIComponent(mForumHide[1]) &&
         String(x.type || '').startsWith('forum_') && x.type !== 'forum_verify');
@@ -3326,18 +3358,18 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
       });
     }
     if (req.method === 'GET' && path === '/api/admin/complaints') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await listReviews(false);
       return send(req, res, 200, { ok: true, complaints: rows.filter(r => r.type === 'complaint') });
     }
     if (req.method === 'GET' && path === '/api/admin/reviews') {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = (await listReviews(false)).filter(r => !r.type);
       return send(req, res, 200, { ok: true, reviews: rows });
     }
     const mReviewApprove = path.match(/^\/api\/admin\/reviews\/([^/]+)\/approve$/);
     if (req.method === 'POST' && mReviewApprove) {
-      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      if (!isAdmin(req)) return denyAdmin(req, res);
       const rows = await listReviews(false);
       const r = rows.find(x => x.review_id === decodeURIComponent(mReviewApprove[1]));
       if (!r) return send(req, res, 404, { ok: false, detail: '评价不存在' });
@@ -3362,6 +3394,9 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
     const m = path.match(/^\/api\/orders\/([^/]+)(?:\/([a-z-]+))?$/);
     if (m) {
       const id = decodeURIComponent(m[1]), action = m[2] || '';
+      /* admin-action-early-guard: quote/paid/status 先验管理员再查订单 */
+      if (req.method === 'POST' && ['quote', 'paid', 'status'].includes(action) && !isAdmin(req))
+        return denyAdmin(req, res);
       const o = await getOrder(id);
       if (!o) return send(req, res, 404, { ok: false, detail: '订单不存在' });
       if (req.method === 'GET' && !action) {
@@ -3375,7 +3410,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
           files: files.map(f => ({ file_id: f.file_id, name: f.name, kind: f.kind, size: f.size, at: f.createdAt })) });
       }
       if (req.method === 'POST' && action === 'quote') {
-        if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+        if (!isAdmin(req)) return denyAdmin(req, res);
         return readBody(req, res, 65536, input => withPayLock(async () => {
           if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
           await refreshOrder(o, id);
@@ -3429,7 +3464,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
         }));
       }
       if (req.method === 'POST' && action === 'paid') {
-        if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+        if (!isAdmin(req)) return denyAdmin(req, res);
         return readBody(req, res, 65536, input => withPayLock(async () => {
           if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
           await refreshOrder(o, id);
@@ -3463,7 +3498,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
         }));
       }
       if (req.method === 'POST' && action === 'status') {
-        if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+        if (!isAdmin(req)) return denyAdmin(req, res);
         return readBody(req, res, 65536, input => withPayLock(async () => {
           if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
           await refreshOrder(o, id);
