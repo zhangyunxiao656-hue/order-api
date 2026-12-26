@@ -1543,7 +1543,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -2701,6 +2701,96 @@ const server = http.createServer(async (req, res) => {
         frozen: users.filter(u => u.status === 'frozen').length,
         pending: users.filter(u => u.status === 'pending').length,
         reports: rows.filter(r => r.type === 'forum_report').length });
+    }
+    /* merge14: search/messages/faq/school-stats/risk/export */
+    if (req.method === 'GET' && path === '/api/search') {
+      const q = clean(url.searchParams.get('q'), 60).toLowerCase();
+      const rows = await forumAllRows();
+      const services = [['简历制作',20,'resume'],['翻译',20,'translation'],['论文成稿',25,'paper'],
+        ['PPT制作',30,'ppt'],['平面设计',30,'poster'],['CAD制图',60,'cad'],['视频制作',60,'video'],
+        ['电路/PCB制作',80,'pcb'],['网站制作',100,'website'],['3D建模',100,'3d'],['Unity制作',120,'unity'],['UE制作',150,'ue']]
+        .filter(x => !q || x[0].toLowerCase().includes(q))
+        .map(x => ({ kind: 'service', title: x[0], price: x[1], url: '/service-' + x[2] }));
+      const posts = rows.filter(r => r.type === 'forum_post' && r.approved &&
+        (!q || (r.title + r.text).toLowerCase().includes(q))).slice(0, 20)
+        .map(r => ({ kind: 'post', title: r.title, school: r.school, url: '/forum' }));
+      const seed = POST_SEED.filter(x => !q || (x.title + x.text).toLowerCase().includes(q))
+        .map(x => ({ kind: 'post', title: x.title, school: '宝库官方', url: '/forum' }));
+      const resources = rows.filter(r => r.type === 'forum_resource' && r.approved &&
+        (!q || (r.title + (r.desc || '')).toLowerCase().includes(q))).slice(0, 20)
+        .map(r => ({ kind: 'resource', title: r.title, quality: Math.min(100,
+          40 + Math.min(30, (r.downloads || 0) * 2) + Math.min(30, (r.liked_by || []).length * 5)),
+          downloads: r.downloads || 0, url: '/forum?view=resources' }));
+      const schools = [...new Set(rows.filter(r => r.type === 'forum_verify' && r.school).map(r => r.school))]
+        .filter(x => !q || x.toLowerCase().includes(q))
+        .map(x => ({ kind: 'school', title: x, url: '/forum?view=schools' }));
+      return send(req, res, 200, { ok: true, q,
+        hot: ['简历','PPT','论文','考研','二手','失物招领','校园大使','资料'],
+        results: [...services, ...seed, ...posts, ...resources, ...schools].slice(0, 60) });
+    }
+    if (req.method === 'GET' && path === '/api/faq') {
+      const q = clean(url.searchParams.get('q'), 60);
+      const all = [
+        ['价格怎么算','起步价看服务页，提交后先报价，确认报价再付款。积分100分抵1元，每单最多抵订单20%。'],
+        ['多久交付','下单写清截止时间，我们确认能不能赶上，赶不上提前说。'],
+        ['能改几次','基础改1次、进阶改3次、精修改5次。'],
+        ['退款','未开始全额退；看样不满意退70%；交付不合格按比例退。投诉页提交，小黑处理。'],
+        ['怎么付款','报价后扫微信/支付宝商户码，按付款单金额付，金额对上自动发密钥解锁。'],
+        ['学校认证','校园邮箱验码、校园网一键、或凭证人工审核，多方交叉核验。没有校园邮箱也能走凭证。'],
+        ['免费一星期','学校认证通过自动免费7天资料库+5元新人券，邀请好友再续7天。'],
+        ['积分怎么用','签到发帖回复攒分，100分抵1元兑换券，下单报价填券码减价。'],
+        ['投诉','投诉页填订单号和情况，小黑处理，不给客服小墨。']];
+      const hit = all.filter(x => !q || (x[0] + x[1]).includes(q));
+      return send(req, res, 200, { ok: true, faq: (hit.length ? hit : all)
+        .map(x => ({ q: x[0], a: x[1] })), fallback: '答不了转客服小墨或投诉小黑' });
+    }
+    if (req.method === 'GET' && path === '/api/forum/messages') {
+      const idn = await forumIdentity(req, {});
+      if (!idn) return send(req, res, 401, { ok: false, detail: '先认证' });
+      const rows = await forumAllRows();
+      const notices = rows.filter(r => r.type === 'forum_notice' && r.to_id === idn.verify_id);
+      const dms = rows.filter(r => r.type === 'forum_dm' && r.to_id === idn.verify_id);
+      return send(req, res, 200, { ok: true,
+        unread: notices.filter(n => !n.read).length + dms.filter(n => !n.read).length,
+        notices: notices.slice(-30).reverse(), dm_unread: dms.filter(n => !n.read).length,
+        verify_status: idn.status, badge: identityBadge(idn) });
+    }
+    if (req.method === 'GET' && path === '/api/forum/school-stats') {
+      const school = clean(url.searchParams.get('school'), 60);
+      const rows = await forumAllRows();
+      const users = rows.filter(r => r.type === 'forum_verify' && r.status === 'approved' &&
+        (!school || r.school === school));
+      return send(req, res, 200, { ok: true, school: school || '全部',
+        members: users.length,
+        ambassadors: users.filter(u => u.ambassador).length,
+        posts: rows.filter(r => r.type === 'forum_post' && (!school || r.school === school)).length,
+        resources: rows.filter(r => r.type === 'forum_resource' && r.approved &&
+          (!school || r.school === school)).length });
+    }
+    if (req.method === 'GET' && path === '/api/admin/risk-daily') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await forumAllRows();
+      const today = now().slice(0, 10);
+      const t = rows.filter(r => String(r.createdAt || '').slice(0, 10) === today);
+      return send(req, res, 200, { ok: true, date: today,
+        new_verify: t.filter(r => r.type === 'forum_verify').length,
+        pending_verify: rows.filter(r => r.type === 'forum_verify' && r.status === 'pending').length,
+        reports: t.filter(r => r.type === 'forum_report').length,
+        complaints: t.filter(r => r.type === 'complaint').length,
+        login_fail_accounts: loginFails.size,
+        frozen: rows.filter(r => r.type === 'forum_verify' && r.status === 'frozen').length });
+    }
+    if (req.method === 'GET' && path === '/api/admin/export-dashboard.csv') {
+      if (!isAdmin(req)) return send(req, res, 403, { ok: false, detail: 'forbidden' });
+      const rows = await forumAllRows();
+      const orders = await listOrders(() => true).catch(() => []);
+      const lines = ['metric,value',
+        'verified,' + rows.filter(r => r.type === 'forum_verify' && r.status === 'approved').length,
+        'posts,' + rows.filter(r => r.type === 'forum_post').length,
+        'orders,' + orders.length,
+        'revenue_yuan,' + orders.reduce((n, o) => n + (Number(o.paid_amount) || 0), 0)];
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8' });
+      return res.end(lines.join('\n'));
     }
     if (req.method === 'POST' && path === '/api/track') {
       if (rateLimited(req, 120, 'track')) return send(req, res, 429, { ok: false, detail: 'too fast' });
