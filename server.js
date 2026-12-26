@@ -646,7 +646,7 @@ function publicOrder(o, full) {
     quote_amount: o.quote_amount || null, pay_amount: o.pay_amount || null, tail: o.tail || null,
     pay_stage: o.pay_stage || null, pay_expires_at: o.pay_expires_at || null, pay_sig: o.pay_sig || null,
     pay_status: o.pay_status || (o.status==='quoted'?'unpaid':null), pay_status_label: PAY_LABELS[o.pay_status] || null,
-    original_amount: o.original_amount || o.quote_amount || null, paid_amount: o.paid_amount || null, version: o.version || 1,
+    original_amount: o.original_amount || o.quote_amount || null, deposit_amount: o.deposit_amount || null, balance_amount: o.balance_amount || null, auto_quote: Boolean(o.auto_quote), paid_amount: o.paid_amount || null, version: o.version || 1,
     events: o.events || [] };
   if (full) { out.requirements = o.requirements; out.contact = o.contact; out.user_email = o.user_email;
     out.notes = o.notes; out.school = o.school; out.paid_channel = o.paid_channel || null; }
@@ -686,6 +686,37 @@ const webhookQueue=[];
 async function reconQueue(kind,detail){ const r={review_id:'RECON-'+Date.now().toString(36).toUpperCase()+crypto.randomBytes(3).toString('hex').toUpperCase(),type:'pay_recon',kind,status:'pending',detail,createdAt:now(),approved:false,order_id:detail&&detail.order_id||null}; try{await saveReview(r);}catch(e){} return r; }
 async function closeExpiredOrders(all){ const t=Date.now(); let n=0; for(const o of all){ if(o.status==='quoted'&&o.pay_expires_at&&Date.parse(o.pay_expires_at)<=t){ o.status='pay_expired'; o.pay_status='expired_closed'; o.slot_cooldown_until=new Date(t+SLOT_COOLDOWN_MS).toISOString(); o.version=(o.version||1)+1; event(o,'pay_expired','付款超时自动关单,尾数进入10分钟冷却,迟付进人工对账'); await saveOrder(o); n++; } } return n; }
 function slotReserved(x,t){ if(!x.pay_amount) return false; if(x.status==='quoted'&&(!x.pay_expires_at||Date.parse(x.pay_expires_at)>t)) return true; return Boolean(x.slot_cooldown_until&&Date.parse(x.slot_cooldown_until)>t); }
+
+/* auto-quote-20261226: 建单即按起步价x档位自动报价, 定金50%带尾数出付款单, 不等人工 */
+const SERVICE_PRICES = { '简历/求职材料':20,'简历制作':20,'翻译/英语':20,'翻译':20,
+  '论文成稿修改与排版':25,'论文成稿':25,'PPT/视频':30,'PPT制作':30,'PPT 制作':30,
+  '平面设计':30,'CAD 制图':60,'CAD制图':60,'视频制作':60,'电路/PCB制作':80,
+  '电路 / PCB 制作':80,'网站制作':100,'3D 建模':100,'3D建模':100,
+  'Unity 制作':120,'Unity制作':120,'虚幻引擎 (UE) 制作':150,'UE 制作':150,'UE制作':150 };
+function tierMult(tier){ const s=String(tier||'');
+  if(/×\s*2(\.0)?/.test(s)||/x\s*2(\.0)?/i.test(s)) return 2;
+  if(/×\s*1\.5/.test(s)||/x\s*1\.5/i.test(s)) return 1.5; return 1; }
+async function autoQuoteOrder(o){
+  if(!o || o.status!=='pending_clarify') return false;
+  const base = SERVICE_PRICES[String(o.service_type||'').trim()];
+  if(!base) return false;
+  const total = Math.round(base*tierMult(o.tier)*100)/100;
+  const deposit = Math.round(total*50)/100;
+  const t = Date.now();
+  const all = await listOrders(); await closeExpiredOrders(all);
+  const used = new Set(all.filter(x=>x.order_id!==o.order_id && slotReserved(x,t))
+    .map(x=>Math.round(x.pay_amount*100)));
+  let tail=1; while(tail<=99 && used.has(Math.round(deposit*100)+tail)) tail++;
+  if(tail>99) return false;
+  o.quote_amount=total; o.original_amount=deposit; o.deposit_amount=deposit;
+  o.balance_amount=Math.round((total-deposit)*100)/100;
+  o.tail=tail; o.pay_amount=Math.round((deposit+tail/100)*100)/100;
+  o.pay_stage='deposit'; o.pay_status='unpaid'; o.auto_quote=true;
+  o.pay_expires_at=new Date(Date.now()+(Number(process.env.PAY_EXPIRE_MS)||600000)).toISOString();
+  o.status='quoted'; o.pay_sig=paySig(o); o.version=(o.version||1)+1;
+  event(o,'quoted','自动报价 '+total+'，先付定金应付 '+o.pay_amount+'，扫码备注订单号');
+  await saveOrder(o); return true;
+}
 async function deliverWebhook(item){ if(!WEBHOOK) return; item.attempts=(item.attempts||0)+1; try{ const r=await fetch(WEBHOOK,{method:'POST',signal:AbortSignal.timeout(5000),headers:{'Content-Type':'application/json','X-Event-Id':item.event_id,'X-Delivery-Id':item.delivery_id,'X-Attempt':String(item.attempts)},body:JSON.stringify(item.payload)}); if(r.status>=200&&r.status<300){item.status='delivered';return;} if(r.status===410||(r.status>=400&&r.status<500&&![408,409,425,429].includes(r.status))){item.status='failed';item.last_error='http '+r.status;return;} throw new Error('http '+r.status); }catch(e){ item.last_error=e.message; item.status=item.attempts>=5?'failed':'pending'; if(item.status==='pending') setTimeout(()=>deliverWebhook(item),Math.min(60000,1000*Math.pow(2,item.attempts))).unref(); } }
 function parseAmount(input){
   if(!input||typeof input!=='object')return null;
@@ -1746,7 +1777,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -2017,8 +2048,9 @@ const server = http.createServer(async (req, res) => {
             (o.contact === contact || (userEmail && o.user_email === userEmail))))[0];
           if (dup) { const ph=sha([subject,contact,requirements,clean(input.service_type,100),clean(input.tier,100)].join('|'));
             if(dup.payload_hash && dup.payload_hash!==ph) return send(req,res,409,{ok:false,detail:'幂等键已用但下单参数不同,请换新幂等键重新下单',order_id:dup.order_id});
+            await autoQuoteOrder(dup);
             return send(req, res, 200, { ok: true, dedup: true, order_id: dup.order_id,
-            status: dup.status, status_label: LABELS[dup.status] }); }
+            status: dup.status, status_label: LABELS[dup.status], order: publicOrder(dup, false) }); }
         }
         const o = { order_id: 'BK' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase() + (seq++),
           subject, type: clean(input.type, 50), service_type: clean(input.service_type, 100),
@@ -2027,10 +2059,12 @@ const server = http.createServer(async (req, res) => {
           deadline: clean(input.deadline, 50) || null, notes: clean(input.notes, 2000),
           invite_code: clean(input.invite_code, 20).toUpperCase() || null,
           client_key: clientKey || null, payload_hash: sha([subject,contact,requirements,clean(input.service_type,100),clean(input.tier,100)].join('|')), site_id:'baoku', pay_account_id:null, version:1, pay_status:null, status: 'pending_clarify', createdAt: now(), events: [] };
-        event(o, 'created', '已提交，待问清要求');
-        await saveOrder(o); notify('order_created', o);
+        event(o, 'created', '已提交');
+        await saveOrder(o);
+        await autoQuoteOrder(o);
+        notify('order_created', o);
         return send(req, res, 201, { ok: true, order_id: o.order_id, status: o.status,
-          status_label: LABELS[o.status] });
+          status_label: LABELS[o.status], order: publicOrder(o, false) });
       }));
     }
     if (req.method === 'GET' && path === '/api/orders') {
@@ -3579,6 +3613,8 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
       const o = await getOrder(id);
       if (!o) return send(req, res, 404, { ok: false, detail: '订单不存在' });
       await closeExpiredOrders([o]);
+      if (req.method === 'GET' && !action && o.status === 'pending_clarify')
+        await withPayLock(async () => { await refreshOrder(o, id); await autoQuoteOrder(o); });
       if (req.method === 'GET' && !action) {
         if (!await canAccess(req, o, url.searchParams.get('contact')))
           return send(req, res, 200, { ok: true, order_id: o.order_id, status: o.status,
