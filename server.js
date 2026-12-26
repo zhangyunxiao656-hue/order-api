@@ -477,10 +477,13 @@ const FORUM_STICKERS = { laugh:'😂', cry:'😭', love:'😍', cool:'😎', thi
   coffee:'☕', sleep:'😴', wow:'😮', angry:'😡', shy:'🥺', salute:'🫡' };
 function forumPublic(r, replyCount) {
   return { post_id: r.post_id || r.review_id, review_id: r.review_id, scope: r.scope, title: r.title || '', text: r.text || '',
-    nickname: r.nickname, school: r.school, category: r.category || '交流',
-    author_id: r.author_id || null, verified: Boolean(r.verified),
-    sticker: r.sticker && FORUM_STICKERS[r.sticker] ? r.sticker : null,
+    nickname: r.anonymous ? '匿名同学' : r.nickname, school: r.school, category: r.category || '交流', anonymous: Boolean(r.anonymous),
+    author_id: r.anonymous ? null : (r.author_id || null), verified: Boolean(r.verified),
+    sticker: r.sticker && FORUM_STICKERS[r.sticker] ? r.sticker : null, sticker_img: r.sticker_img || null,
     voice_data: r.voice_data || null, voice_dur: r.voice_dur || null,
+    best_reply_id: r.best_reply_id || null,
+    poll: r.poll ? { options: r.poll.options.map(o => ({ text: o.text, votes: (o.voters || []).length })),
+      total: r.poll.options.reduce((n, o) => n + (o.voters || []).length, 0) } : null,
     views: r.views || 0, likes: (r.liked_by || []).length,
     pinned: Boolean(r.pinned), essence: Boolean(r.essence), tags: r.tags || [],
     heat: forumHeat(r, replyCount), hot: forumHeat(r, replyCount) >= 20,
@@ -495,18 +498,75 @@ function forumLevel(rows, authorId) {
   if (!authorId) return { points: 0, level: 1, title: '新吧友' };
   let points = 0;
   for (const r of rows) {
-    if (r.type === 'forum_verify' && r.verify_id === authorId) points += (r.checkins || []).length * 2;
+    if (r.type === 'forum_verify' && r.verify_id === authorId) points += (r.checkins || []).length * 2 + (r.learn_done || []).length * 3 + (r.invite_bonus || 0);
     if (r.author_id !== authorId) continue;
     if (r.type === 'forum_post') points += 5;
     if (r.type === 'forum_reply') points += 2;
+    if (r.type === 'forum_resource' && r.approved) points += 10 + Math.min(50, (r.downloads || 0) * 2);
     points += (r.liked_by || []).length * 3;
     if (r.essence) points += 20;
+    if (r.type === 'forum_reply' && rows.some(p => p.type === 'forum_post' && p.best_reply_id === r.review_id)) points += 15;
   }
   const tiers = [[0,1,'新吧友'],[20,2,'活跃吧友'],[60,3,'资深吧友'],[150,4,'吧内达人'],[400,5,'传奇吧友']];
   let cur = tiers[0];
   for (const t of tiers) if (points >= t[0]) cur = t;
   return { points, level: cur[1], title: cur[2] };
 }
+
+/* ---- 资料库/学习库/勋章/积分折扣: 粘性 ---- */
+const LEARN_SEED = [
+  {id:'learn-resume',cat:'求职',title:'简历成品长什么样',desc:'看一份能直接投的简历结构,照着改自己的。',url:'/samples',minutes:5},
+  {id:'learn-ppt',cat:'汇报',title:'PPT 一页一结论',desc:'标题写结论,正文只留证据,汇报不被打回。',url:'/samples',minutes:5},
+  {id:'learn-paper',cat:'论文',title:'论文提纲先行',desc:'先定问题、方法、结论三句,再展开写。',url:'/service-paper',minutes:8},
+  {id:'learn-excel',cat:'办公',title:'Excel 台账不乱',desc:'一表一事、公式锁定、筛选汇总。',url:'/samples',minutes:6},
+  {id:'learn-cad',cat:'工科',title:'CAD 图纸看什么',desc:'尺寸、公差、粗糙度三处先核。',url:'/service-cad',minutes:6},
+  {id:'learn-pcb',cat:'工科',title:'PCB 从原理图到打样',desc:'原理图、布局、DRC、Gerber 一条线。',url:'/service-circuit',minutes:8},
+  {id:'learn-video',cat:'创作',title:'短视频前2秒钩子',desc:'先给结果画面,再讲过程。',url:'/service-video',minutes:5},
+  {id:'learn-site',cat:'开发',title:'做网站先定三页',desc:'首页、详情、下单,先跑通再美化。',url:'/service-website',minutes:6},
+  {id:'learn-unity',cat:'开发',title:'Unity 状态机入门',desc:'待机、移动、攻击三状态先拆清。',url:'/service-unity',minutes:8},
+  {id:'learn-translate',cat:'语言',title:'翻译术语表先行',desc:'专名统一,全文不打架。',url:'/service-translation',minutes:5},
+  {id:'learn-checkin',cat:'习惯',title:'每日签到攒积分',desc:'签到+2分,100分抵1元下单折扣。',url:'/forum',minutes:1},
+  {id:'learn-ask',cat:'互助',title:'在论坛问个好问题',desc:'说清学校、科目、卡在哪一步,回复快一倍。',url:'/forum',minutes:3},
+];
+const RESOURCE_SEED = [
+  {resource_id:'seed-samples',title:'宝库18类成品样例合集',cat:'模板',subject:'简历/PPT/论文/CAD/PCB',desc:'官方样例,看成品标准再下单或照着做。',link:'/samples',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T00:00:00.000Z'},
+  {resource_id:'seed-flow',title:'下单到交付全流程说明',cat:'指南',subject:'接单',desc:'报价、付款、密钥、交付、售后一次看清。',link:'/flow',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T00:00:00.000Z'},
+  {resource_id:'seed-services',title:'12类服务价格与交付清单',cat:'指南',subject:'接单',desc:'每类多少钱、交什么、改几次。',link:'/services',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T00:00:00.000Z'},
+];
+function forumWallet(rows, idn) {
+  const lv = forumLevel(rows, idn.verify_id);
+  const spent = idn.points_spent || 0;
+  return { points: lv.points, spent, balance: Math.max(0, lv.points - spent), level: lv,
+    coupons: (idn.coupons || []).slice(-20).reverse(),
+    rule: '100积分抵1元,兑换1/3/5/10元券,报价时填券码直接减,有效期30天' };
+}
+function forumBadges(rows, idn) {
+  const mine = rows.filter(r => r.author_id === idn.verify_id);
+  const posts = mine.filter(r => r.type === 'forum_post').length;
+  const replies = mine.filter(r => r.type === 'forum_reply').length;
+  const resources = mine.filter(r => r.type === 'forum_resource' && r.approved).length;
+  const checkins = (idn.checkins || []).length;
+  const learn = (idn.learn_done || []).length;
+  const lv = forumLevel(rows, idn.verify_id);
+  const best = mine.some(r => r.type === 'forum_reply' && rows.some(p => p.type === 'forum_post' && p.best_reply_id === r.review_id));
+  const defs = [
+    ['first-post','🌱','初来乍到','发第1帖',posts>=1],['posts10','✍️','笔耕不辍','发10帖',posts>=10],
+    ['reply10','💬','热心吧友','回复10次',replies>=10],['best','🏆','最佳答案','回复被采纳',best],
+    ['checkin7','📅','坚持一周','签到7天',checkins>=7],['checkin30','🔥','月度全勤','签到30天',checkins>=30],
+    ['resource1','📦','资料分享者','分享1份资料',resources>=1],['resource5','🗂️','资料达人','分享5份资料',resources>=5],
+    ['learn5','🎓','学习之星','学完5课',learn>=5],['points100','⭐','百分俱乐部','积分满100',lv.points>=100],
+    ['points500','👑','传奇之路','积分满500',lv.points>=500],['invite3','🤝','邀请达人','邀3位同学入驻',(idn.invite_count||0)>=3],
+  ];
+  return defs.map(d => ({ id:d[0], icon:d[1], name:d[2], desc:d[3], got:Boolean(d[4]) }));
+}
+function resourcePublic(r, idn) {
+  const unlocked = !r.cost || (idn && (r.author_id === idn.verify_id || (idn.resource_unlocks || []).includes(r.resource_id)));
+  return { resource_id:r.resource_id, title:r.title, cat:r.cat, subject:r.subject, desc:r.desc,
+    cost:r.cost||0, nickname:r.nickname, school:r.school, downloads:r.downloads||0,
+    likes:(r.liked_by||[]).length, liked:Boolean(idn && (r.liked_by||[]).includes(idn.verify_id)),
+    unlocked:Boolean(unlocked), link: unlocked ? r.link : null, seed:Boolean(r.seed), createdAt:r.createdAt };
+}
+
 async function forumRows() {
   const rows = await listReviews(false);
   return rows.filter(r => r.type === 'forum_post' || r.type === 'forum_reply');
@@ -635,15 +695,37 @@ function forumMsgFields(input, maxText) {
     voice = v;
     dur = Math.min(60, Math.max(1, Math.round(Number(input.voice_dur) || 1)));
   }
-  if (!text && !sticker && !voice) return { error: '写点内容，或发表情包/语音' };
+  let stickerImg = null;
+  if (input.sticker_img) {
+    const v = String(input.sticker_img);
+    if (v.length > 700000) return { error: '表情包图片太大，换一张小一点的' };
+    if (!/^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(v)) return { error: '表情包图片格式不对' };
+    stickerImg = v;
+  }
+  if (!text && !sticker && !voice && !stickerImg) return { error: '写点内容，或发表情包/语音' };
   if (text && forumBad(text)) return { error: '内容含不允许发布的信息' };
-  return { text, sticker: sticker || null, voice_data: voice, voice_dur: dur };
+  return { text, sticker: sticker || null, sticker_img: stickerImg, voice_data: voice, voice_dur: dur };
 }
 function forumMsgPublic(r) {
   return { msg_id: r.review_id, nickname: r.nickname, school: r.school, author_id: r.author_id || null,
     verified: Boolean(r.verified), text: r.text || '',
-    sticker: r.sticker && FORUM_STICKERS[r.sticker] ? r.sticker : null,
+    sticker: r.sticker && FORUM_STICKERS[r.sticker] ? r.sticker : null, sticker_img: r.sticker_img || null,
     voice_data: r.voice_data || null, voice_dur: r.voice_dur || null, createdAt: r.createdAt };
+}
+async function forumNotice(toId, from, kind, postId, text) {
+  if (!toId || (from && toId === from.verify_id)) return;
+  const nid = 'FN-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+  await saveReview({ review_id: nid, order_id: nid, type: 'forum_notice', to_id: toId,
+    from_id: from ? from.verify_id : null, nickname: from ? from.nickname : '', school: from ? from.school : '',
+    kind, post_id: postId || null, text: clean(text, 200), read: false,
+    rating: 0, approved: false, status: 'open', createdAt: now() });
+}
+async function forumMentions(text, from, postId) {
+  const names = [...String(text || '').matchAll(/@([\u4e00-\u9fa5A-Za-z0-9_]{1,24})/g)].map(m => m[1]);
+  if (!names.length) return;
+  const rows = await forumAllRows();
+  for (const u of rows.filter(r => r.type === 'forum_verify' && r.status === 'approved' && names.includes(r.nickname)))
+    await forumNotice(u.verify_id, from, 'mention', postId, text);
 }
 async function createVerification(fields) {
   const token = crypto.randomBytes(24).toString('hex');
@@ -664,7 +746,7 @@ const server = http.createServer(async (req, res) => {
         db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
         mail: mailConfigured(), mail_provider: mailProvider() || null, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine'], time: now() });
+        features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -1216,7 +1298,8 @@ const server = http.createServer(async (req, res) => {
         nickname: idn ? idn.nickname : null, school: idn ? idn.school : null,
         user_id: idn ? idn.verify_id : null, stickers: Object.keys(FORUM_STICKERS),
         level: idn ? forumLevel(await forumAllRows(), idn.verify_id) : null,
-        bookmarks: idn ? (idn.bookmarks || []) : [],
+        bookmarks: idn ? (idn.bookmarks || []) : [], follow_schools: idn ? (idn.follow_schools || []) : [],
+        unread_notices: idn ? (await forumAllRows()).filter(r => r.type === 'forum_notice' && r.to_id === idn.verify_id && !r.read).length : 0,
         checkin: idn ? { today: (idn.checkins || []).includes(new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)),
           total: (idn.checkins || []).length } : null });
     }
@@ -1276,7 +1359,7 @@ const server = http.createServer(async (req, res) => {
         const nickname = idn.nickname, school = idn.school;
         const title = clean(input.title, 80);
         const scope = input.scope === 'campus' ? 'school' : (['all', 'school', 'lan'].includes(input.scope) ? input.scope : 'all');
-        const category = ['交流', '学习', '校园', '求助', '活动', '闲聊'].includes(input.category) ? input.category : '交流';
+        const category = ['交流', '学习', '校园', '求助', '活动', '闲聊', '考研保研', '就业实习', '二手', '失物招领', '拼车拼单', '社团', '树洞', '课程'].includes(input.category) ? input.category : '交流';
         if (title.length < 2) return send(req, res, 422, { ok: false, detail: '标题至少2个字' });
         if (forumBad(title)) return send(req, res, 422, { ok: false, detail: '内容含不允许发布的信息' });
         const f = forumMsgFields(input, 3000);
@@ -1285,10 +1368,15 @@ const server = http.createServer(async (req, res) => {
         const email = await authUser(req);
         const r = Object.assign({ review_id: pid, post_id: pid, order_id: pid, type: 'forum_post', scope, category,
           nickname, school, title, lan_key: lanKey(req), user_email: email || null,
-          author_id: idn.verify_id, verified: true, views: 0, liked_by: [], pinned: false, essence: false,
+          author_id: idn.verify_id, verified: true, anonymous: Boolean(input.anonymous), views: 0, liked_by: [], pinned: false, essence: false,
           tags: (Array.isArray(input.tags) ? input.tags : []).map(t => clean(t, 16)).filter(Boolean).slice(0, 3),
           rating: 0, approved: true, status: 'open', createdAt: now() }, f);
+        const pollOpts = (Array.isArray(input.poll_options) ? input.poll_options : [])
+          .map(o => clean(o, 40)).filter(Boolean).slice(0, 6);
+        if (pollOpts.length === 1) return send(req, res, 422, { ok: false, detail: '投票至少2个选项' });
+        if (pollOpts.length >= 2) r.poll = { options: pollOpts.map(t => ({ text: t, voters: [] })) };
         await saveReview(r);
+        await forumMentions(title + ' ' + f.text, idn, pid);
         notify('forum_post', { order_id: pid, status: scope, service_type: school });
         return send(req, res, 201, { ok: true, post: forumPublic(r, 0) });
       });
@@ -1327,6 +1415,8 @@ const server = http.createServer(async (req, res) => {
           author_id: idn.verify_id, verified: true,
           rating: 0, approved: true, status: 'open', createdAt: now() }, f);
         await saveReview(r);
+        await forumNotice(post.author_id, idn, 'reply', pid, f.text || '回复了你的帖子');
+        await forumMentions(f.text, idn, pid);
         return send(req, res, 201, { ok: true, reply: forumPublic(r, 0) });
       });
     }
@@ -1371,6 +1461,47 @@ const server = http.createServer(async (req, res) => {
         }
         notify('forum_report', { order_id: target.post_id, status: String(openReports), service_type: target.school });
         return send(req, res, 201, { ok: true, reports: openReports, hidden, detail: '举报已收到，管理员会处理' });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/forum/top10') {
+      const rows = await forumRows();
+      const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+      const cstDay = t => new Date(Date.parse(t || '') + 8 * 3600000).toISOString().slice(0, 10);
+      const reps = rows.filter(r => r.type === 'forum_reply' && r.approved);
+      const posts = rows.filter(r => r.type === 'forum_post' && r.approved && r.scope !== 'lan')
+        .map(r => { const rs = reps.filter(x => x.post_id === r.post_id);
+          const uniq = new Set(rs.filter(x => cstDay(x.createdAt) === today).map(x => x.author_id || x.nickname)).size;
+          return { r, score: uniq * 4 + rs.length + (r.liked_by || []).length * 2 + (cstDay(r.createdAt) === today ? 2 : 0), rc: rs.length }; })
+        .sort((a, b) => b.score - a.score).slice(0, 10);
+      return send(req, res, 200, { ok: true, date: today,
+        posts: posts.map(x => Object.assign(forumPublic(x.r, x.rc), { top_score: x.score })) });
+    }
+    if (req.method === 'GET' && path === '/api/forum/invite') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      if (!idn.invite_code) { idn.invite_code = 'BQ-' + crypto.randomBytes(3).toString('hex').toUpperCase(); await saveReview(idn); }
+      return send(req, res, 200, { ok: true, invite_code: idn.invite_code,
+        invite_count: idn.invite_count || 0, invited: Boolean(idn.invited_by),
+        link: '/forum?invite=' + idn.invite_code,
+        rule: '邀同学认证入驻:你+20分,同学+10分,同校再+10分;每人只能被邀一次' });
+    }
+    if (req.method === 'POST' && path === '/api/forum/invite/redeem') {
+      if (rateLimited(req, 10, 'forum-invite')) return send(req, res, 429, { ok: false, detail: '太频繁' });
+      return readBody(req, res, 16384, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const code = clean((input || {}).code, 20).toUpperCase();
+        if (idn.invited_by) return send(req, res, 422, { ok: false, detail: '你已经用过邀请码了' });
+        const rows = await forumAllRows();
+        const inviter = rows.find(r => r.type === 'forum_verify' && r.invite_code === code && r.status === 'approved');
+        if (!inviter) return send(req, res, 422, { ok: false, detail: '邀请码不对' });
+        if (inviter.verify_id === idn.verify_id) return send(req, res, 422, { ok: false, detail: '不能邀自己' });
+        const sameSchool = inviter.school === idn.school;
+        idn.invited_by = inviter.verify_id; idn.invite_bonus = (idn.invite_bonus || 0) + 10 + (sameSchool ? 10 : 0);
+        inviter.invite_count = (inviter.invite_count || 0) + 1;
+        inviter.invite_bonus = (inviter.invite_bonus || 0) + 20 + (sameSchool ? 10 : 0);
+        await saveReview(idn); await saveReview(inviter);
+        await forumNotice(inviter.verify_id, idn, 'invite', null, '用你的邀请码入驻了');
+        return send(req, res, 200, { ok: true, same_school: sameSchool,
+          bonus: 10 + (sameSchool ? 10 : 0), detail: '邀请成功,积分已到账' });
       });
     }
     if (req.method === 'POST' && path === '/api/forum/checkin') {
@@ -1428,6 +1559,208 @@ const server = http.createServer(async (req, res) => {
       if (!r) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
       r.approved = false; r.status = 'hidden'; await saveReview(r);
       return send(req, res, 200, { ok: true });
+    }
+
+    if (req.method === 'GET' && path === '/api/forum/notices') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      const rows = (await forumAllRows()).filter(r => r.type === 'forum_notice' && r.to_id === idn.verify_id)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 100);
+      return send(req, res, 200, { ok: true, unread: rows.filter(r => !r.read).length,
+        notices: rows.map(r => ({ notice_id: r.review_id, kind: r.kind, nickname: r.nickname, school: r.school,
+          post_id: r.post_id, text: r.text, read: Boolean(r.read), createdAt: r.createdAt })) });
+    }
+    if (req.method === 'POST' && path === '/api/forum/notices/read') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      const rows = (await forumAllRows()).filter(r => r.type === 'forum_notice' && r.to_id === idn.verify_id && !r.read);
+      for (const r of rows) { r.read = true; await saveReview(r); }
+      return send(req, res, 200, { ok: true, read: rows.length });
+    }
+    if (req.method === 'POST' && path === '/api/forum/follow-school') {
+      return readBody(req, res, 16384, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const school = clean((input || {}).school, 60);
+        if (!validSchoolName(school)) return send(req, res, 422, { ok: false, detail: '学校名不对' });
+        idn.follow_schools = idn.follow_schools || [];
+        const i = idn.follow_schools.indexOf(school);
+        if (i >= 0) idn.follow_schools.splice(i, 1); else idn.follow_schools.push(school);
+        await saveReview(idn);
+        return send(req, res, 200, { ok: true, following: i < 0, follow_schools: idn.follow_schools });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/forum/stickers') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      const rows = (await forumAllRows()).filter(r => r.type === 'forum_sticker' && r.author_id === idn.verify_id && r.approved)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+      return send(req, res, 200, { ok: true, stickers: rows.map(r => ({ sticker_id: r.review_id, name: r.name, image_data: r.image_data })) });
+    }
+    if (req.method === 'POST' && path === '/api/forum/stickers') {
+      if (rateLimited(req, 20, 'forum-sticker-add')) return send(req, res, 429, { ok: false, detail: '太频繁' });
+      return readBody(req, res, 900000, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const img = String((input || {}).image_data || '');
+        if (img.length > 700000 || !/^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(img))
+          return send(req, res, 422, { ok: false, detail: '表情包图片格式不对或太大' });
+        const mine = (await forumAllRows()).filter(r => r.type === 'forum_sticker' && r.author_id === idn.verify_id && r.approved);
+        if (mine.length >= 30) return send(req, res, 422, { ok: false, detail: '自定义表情包最多30个，先删几个' });
+        const sid = 'FS-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+        await saveReview({ review_id: sid, order_id: sid, type: 'forum_sticker', author_id: idn.verify_id,
+          nickname: idn.nickname, school: idn.school, name: clean((input || {}).name, 20) || '我的表情包',
+          image_data: img, rating: 0, approved: true, status: 'open', createdAt: now() });
+        return send(req, res, 201, { ok: true, sticker_id: sid });
+      });
+    }
+    const mStickerDel = path.match(/^\/api\/forum\/stickers\/([^/]+)\/delete$/);
+    if (req.method === 'POST' && mStickerDel) {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      const rows = await forumAllRows();
+      const r = rows.find(x => x.type === 'forum_sticker' && x.review_id === decodeURIComponent(mStickerDel[1]) && x.author_id === idn.verify_id);
+      if (!r) return send(req, res, 404, { ok: false, detail: '表情包不存在' });
+      r.approved = false; r.status = 'deleted'; await saveReview(r);
+      return send(req, res, 200, { ok: true });
+    }
+    const mPollVote = path.match(/^\/api\/forum\/posts\/([^/]+)\/vote$/);
+    if (req.method === 'POST' && mPollVote) {
+      return readBody(req, res, 16384, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const rows = await forumRows();
+        const post = rows.find(r => r.type === 'forum_post' && r.post_id === decodeURIComponent(mPollVote[1]) && r.approved && r.poll);
+        if (!post) return send(req, res, 404, { ok: false, detail: '投票不存在' });
+        if (post.scope === 'lan' && post.lan_key !== lanKey(req)) return send(req, res, 403, { ok: false, detail: '同网局域只有同校园网能投' });
+        const idx = Number((input || {}).option);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= post.poll.options.length)
+          return send(req, res, 422, { ok: false, detail: '选项不对' });
+        let mine = -1;
+        post.poll.options.forEach((o, i) => { o.voters = o.voters || [];
+          const j = o.voters.indexOf(idn.verify_id); if (j >= 0) { mine = i; o.voters.splice(j, 1); } });
+        if (mine !== idx) post.poll.options[idx].voters.push(idn.verify_id);
+        await saveReview(post);
+        return send(req, res, 200, { ok: true, poll: forumPublic(post, 0).poll, my_vote: mine === idx ? null : idx });
+      });
+    }
+    const mBest = path.match(/^\/api\/forum\/posts\/([^/]+)\/best$/);
+    if (req.method === 'POST' && mBest) {
+      return readBody(req, res, 16384, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const rows = await forumRows();
+        const post = rows.find(r => r.type === 'forum_post' && r.post_id === decodeURIComponent(mBest[1]) && r.approved);
+        if (!post) return send(req, res, 404, { ok: false, detail: '帖子不存在' });
+        if (post.author_id !== idn.verify_id) return send(req, res, 403, { ok: false, detail: '只有楼主能采纳最佳回复' });
+        const reply = rows.find(r => r.type === 'forum_reply' && r.post_id === post.post_id &&
+          r.review_id === clean((input || {}).reply_id, 80) && r.approved);
+        if (!reply) return send(req, res, 404, { ok: false, detail: '回复不存在' });
+        post.best_reply_id = post.best_reply_id === reply.review_id ? null : reply.review_id;
+        await saveReview(post);
+        if (post.best_reply_id) await forumNotice(reply.author_id, idn, 'best', post.post_id, '你的回复被采纳为最佳回复');
+        return send(req, res, 200, { ok: true, best_reply_id: post.best_reply_id });
+      });
+    }
+
+    if (req.method === 'GET' && path === '/api/forum/resources') {
+      const idn = await forumIdentity(req, {});
+      const q = clean(url.searchParams.get('q'), 60).toLowerCase();
+      const cat = clean(url.searchParams.get('cat'), 20);
+      const sort = clean(url.searchParams.get('sort'), 10) || 'hot';
+      let rows = (await forumAllRows()).filter(r => r.type === 'forum_resource' && r.approved);
+      let all = RESOURCE_SEED.concat(rows);
+      if (cat) all = all.filter(r => r.cat === cat);
+      if (q) all = all.filter(r => (r.title+' '+r.subject+' '+r.desc+' '+r.school+' '+r.nickname).toLowerCase().includes(q));
+      all.sort((a,b) => sort === 'new' ? String(b.createdAt).localeCompare(String(a.createdAt))
+        : ((b.downloads||0)*3+(b.liked_by||[]).length) - ((a.downloads||0)*3+(a.liked_by||[]).length));
+      return send(req, res, 200, { ok:true, resources: all.slice(0,100).map(r => resourcePublic(r, idn && idn.status==='approved' ? idn : null)) });
+    }
+    if (req.method === 'POST' && path === '/api/forum/resources') {
+      if (rateLimited(req, 6, 'forum-resource')) return send(req, res, 429, { ok:false, detail:'分享太频繁' });
+      return readBody(req, res, 32768, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const title = clean((input||{}).title, 80), cat = clean((input||{}).cat, 20) || '资料';
+        const subject = clean((input||{}).subject, 40), desc = clean((input||{}).desc, 500);
+        const link = clean((input||{}).link, 500);
+        const cost = Math.max(0, Math.min(50, Math.round(Number((input||{}).cost) || 0)));
+        if (title.length < 4 || !desc) return send(req, res, 422, { ok:false, detail:'标题和介绍写清楚' });
+        if (!/^(https:\/\/|\/)/.test(link)) return send(req, res, 422, { ok:false, detail:'链接填 https 开头或站内路径' });
+        if (forumBad(title+desc)) return send(req, res, 422, { ok:false, detail:'内容含不允许发布的信息' });
+        const rid = 'FR-' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const r = { review_id:rid, order_id:rid, resource_id:rid, type:'forum_resource', author_id:idn.verify_id,
+          nickname:idn.nickname, school:idn.school, title, cat, subject, desc, link, cost,
+          downloads:0, liked_by:[], rating:0, approved:true, status:'open', createdAt:now() };
+        await saveReview(r);
+        return send(req, res, 201, { ok:true, resource: resourcePublic(r, idn), detail:'资料已上架,+10积分,被下载再+2/次' });
+      });
+    }
+    const mResAct = path.match(/^\/api\/forum\/resources\/([^/]+)\/(download|like)$/);
+    if (mResAct && req.method === 'POST') {
+      return readBody(req, res, 16384, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const rid = decodeURIComponent(mResAct[1]);
+        const seed = RESOURCE_SEED.find(r => r.resource_id === rid);
+        const rows = await forumAllRows();
+        const r = seed || rows.find(x => x.type === 'forum_resource' && x.resource_id === rid && x.approved);
+        if (!r) return send(req, res, 404, { ok:false, detail:'资料不存在' });
+        if (mResAct[2] === 'like') {
+          if (seed) return send(req, res, 200, { ok:true, likes:0, liked:false });
+          r.liked_by = r.liked_by || [];
+          const i = r.liked_by.indexOf(idn.verify_id);
+          if (i >= 0) r.liked_by.splice(i,1); else r.liked_by.push(idn.verify_id);
+          await saveReview(r);
+          return send(req, res, 200, { ok:true, likes:r.liked_by.length, liked:i<0 });
+        }
+        idn.resource_unlocks = idn.resource_unlocks || [];
+        const own = r.author_id === idn.verify_id;
+        let charged = 0;
+        if (r.cost && !own && !idn.resource_unlocks.includes(rid)) {
+          const w = forumWallet(rows, idn);
+          if (w.balance < r.cost) return send(req, res, 422, { ok:false, detail:'积分不够,需要'+r.cost+'分,你有'+w.balance+'分,签到发帖攒分' });
+          idn.points_spent = (idn.points_spent || 0) + r.cost; charged = r.cost;
+          idn.resource_unlocks.push(rid);
+        }
+        if (!seed && !own) { r.downloads = (r.downloads||0) + 1; await saveReview(r); }
+        await saveReview(idn);
+        return send(req, res, 200, { ok:true, link:r.link, charged, downloads:r.downloads||0 });
+      });
+    }
+    if (req.method === 'GET' && path === '/api/forum/learn') {
+      const idn = await forumIdentity(req, {});
+      const done = idn && idn.status === 'approved' ? (idn.learn_done || []) : [];
+      const day = Math.floor((Date.now() + 8*3600000) / 86400000);
+      return send(req, res, 200, { ok:true, daily: LEARN_SEED[day % LEARN_SEED.length],
+        lessons: LEARN_SEED.map(l => Object.assign({}, l, { done: done.includes(l.id), points:3 })),
+        done_count: done.length, total: LEARN_SEED.length });
+    }
+    const mLearn = path.match(/^\/api\/forum\/learn\/([^/]+)\/done$/);
+    if (mLearn && req.method === 'POST') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      const lesson = LEARN_SEED.find(l => l.id === decodeURIComponent(mLearn[1]));
+      if (!lesson) return send(req, res, 404, { ok:false, detail:'课程不存在' });
+      idn.learn_done = idn.learn_done || [];
+      const already = idn.learn_done.includes(lesson.id);
+      if (!already) { idn.learn_done.push(lesson.id); await saveReview(idn); }
+      return send(req, res, 200, { ok:true, already, done_count:idn.learn_done.length,
+        detail: already ? '这课学过了' : '学完+3积分' });
+    }
+    if (req.method === 'GET' && path === '/api/forum/wallet') {
+      const idn = await requireVerified(req, res, {}); if (!idn) return;
+      const rows = await forumAllRows();
+      return send(req, res, 200, { ok:true, wallet: forumWallet(rows, idn), badges: forumBadges(rows, idn),
+        checkin:{ total:(idn.checkins||[]).length } });
+    }
+    if (req.method === 'POST' && path === '/api/forum/redeem') {
+      return readBody(req, res, 16384, async input => {
+        const idn = await requireVerified(req, res, input || {}); if (!idn) return;
+        const yuan = Number((input||{}).yuan);
+        if (![1,3,5,10].includes(yuan)) return send(req, res, 422, { ok:false, detail:'只能兑换1/3/5/10元券' });
+        const rows = await forumAllRows();
+        const w = forumWallet(rows, idn);
+        if (w.balance < yuan*100) return send(req, res, 422, { ok:false, detail:'积分不够,需要'+(yuan*100)+'分,你有'+w.balance+'分' });
+        idn.points_spent = (idn.points_spent || 0) + yuan*100;
+        const code = 'BK-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+        idn.coupons = idn.coupons || [];
+        const coupon = { code, yuan, used:false, createdAt:now(),
+          expires_at:new Date(Date.now()+30*86400000).toISOString() };
+        idn.coupons.push(coupon);
+        await saveReview(idn);
+        return send(req, res, 201, { ok:true, coupon, balance: forumWallet(await forumAllRows(), idn).balance,
+          detail:'兑换成功,下单报价时把券码发客服,报价直接减'+yuan+'元' });
+      });
     }
     if (req.method === 'POST' && path === '/api/complaints') {
       if (rateLimited(req, 10, 'complaint')) return send(req, res, 429, { ok: false, detail: '提交太频繁，请稍后再试' });
@@ -1498,7 +1831,19 @@ const server = http.createServer(async (req, res) => {
         return readBody(req, res, 65536, input => withPayLock(async () => {
           if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
           await refreshOrder(o, id);
-          const amount = Math.round(Number(input.amount) * 100) / 100;
+          let amount = Math.round(Number(input.amount) * 100) / 100;
+          let couponApplied = null;
+          const couponCode = clean(input.coupon_code, 40).toUpperCase();
+          if (couponCode) {
+            const rows = await forumAllRows();
+            const owner = rows.find(r => r.type === 'forum_verify' && (r.coupons || []).some(c => c.code === couponCode));
+            const coupon = owner && owner.coupons.find(c => c.code === couponCode);
+            if (!coupon || coupon.used || Date.parse(coupon.expires_at) < Date.now())
+              return send(req, res, 422, { ok: false, detail: '积分券无效或已用或过期' });
+            amount = Math.max(1, Math.round((amount - coupon.yuan) * 100) / 100);
+            coupon.used = true; coupon.used_order = id; coupon.used_at = now();
+            await saveReview(owner); couponApplied = coupon;
+          }
           if (!(amount > 0 && amount <= 100000) ||
               Math.abs(Number(input.amount) * 100 - Math.round(Number(input.amount) * 100)) >= 0.001)
             return send(req, res, 422, { ok: false, detail: '金额不对' });
@@ -1521,7 +1866,7 @@ const server = http.createServer(async (req, res) => {
           o.status = 'quoted'; o.pay_sig = paySig(o);
           /* New stage unpaid: previous stage key must not unlock or block re-issue. */
           delete o.key_hash; delete o.key_enc; o.key_used = false; delete o.notify_id;
-          event(o, 'quoted', '报价 ' + amount + '，应付 ' + o.pay_amount);
+          event(o, 'quoted', '报价 ' + amount + '，应付 ' + o.pay_amount + (couponApplied ? '，积分券-' + couponApplied.yuan + '元' : ''));
           await saveOrder(o);
           return send(req, res, 200, { ok: true, order: publicOrder(o, false),
             pay_url_params: '?order=' + o.order_id + '&amount=' + o.pay_amount + '&tail=' + tail +
