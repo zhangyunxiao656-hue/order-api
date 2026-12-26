@@ -742,7 +742,7 @@ const POST_SEED = [
    createdAt:'2026-12-26T08:00:00.000Z'},
   {post_id:'seed-free-week',category:'活动',pinned:true,essence:true,tags:['新人免费','邀请好友'],
    title:'新用户免费一星期,邀请好友再续7天',
-   text:'活动启动:新用户完成学校认证,自动免费使用7天——资料库里要积分解锁的资料,这7天全部免费下;另外送5元新人券,下单报价时填券码直接减5元(30天内有效)。\n\n邀请好友一起:在「我的」里复制邀请链接或邀请码发给同学,对方认证后填你的邀请码——你免费期再+7天、+20积分,对方+10积分,同校双方再各+10分,邀满3/5/10人还有阶梯奖励。邀得越多,免费期越长。\n\n免费期剩几天、到哪天,在「我的」积分卡里能看到。先认证,把免费周领了再说。',
+   text:'活动启动:新用户完成学校认证,自动免费使用7天——资料库里要积分解锁的资料,这7天全部免费下;另外送5元新人券,下单报价时填券码抵扣(30天内有效,每单限一张,抵扣不超过订单20%,应付最低1元,超额不找零不退分)。\n\n邀请好友一起:在「我的」里复制邀请链接或邀请码发给同学,对方认证后填你的邀请码——你免费期再+7天、+20积分,对方+10积分,同校双方再各+10分,邀满3/5/10人还有阶梯奖励。邀得越多,免费期越长。\n\n免费期剩几天、到哪天,在「我的」积分卡里能看到。先认证,把免费周领了再说。',
    createdAt:'2026-12-26T06:50:00.000Z'},
   {post_id:'seed-welcome',category:'交流',pinned:true,essence:true,tags:['新人必看','版规'],
    title:'欢迎来到宝库论坛｜先看这一帖再发帖',
@@ -754,7 +754,7 @@ const POST_SEED = [
    createdAt:'2026-12-26T05:50:00.000Z'},
   {post_id:'seed-points',category:'活动',pinned:false,essence:false,tags:['签到','积分','邀请'],
    title:'签到攒积分,100分抵1元,邀请同校翻倍',
-   text:'每天签到+2分,发帖+5分,回复+2分,分享资料+10分,学完一课+3分,回复被采纳最佳+15分。\n\n100积分抵1元,可以兑换1/3/5/10元券,下单报价时填券码直接减价。\n\n在「我的」里复制邀请链接发给同学:对方认证后你+20分、对方+10分,同校双方再各+10分,邀满3/5/10人还有阶梯奖励。先邀同班同学,校内版块马上热闹起来。',
+   text:'每天签到+2分,发帖+5分,回复+2分,分享资料+10分,学完一课+3分,回复被采纳最佳+15分。\n\n100积分抵1元,可以兑换1/3/5/10元券,下单报价时填券码直接减价。每单限用一张积分券，抵扣不超过订单金额20%（向下取整到元），应付最低1元；券面额超过上限只抵上限，多余面额不找零不退分，建议选合适面额。\n\n在「我的」里复制邀请链接发给同学:对方认证后你+20分、对方+10分,同校双方再各+10分,邀满3/5/10人还有阶梯奖励。先邀同班同学,校内版块马上热闹起来。',
    createdAt:'2026-12-26T05:40:00.000Z'},
   {post_id:'seed-library',category:'学习',pinned:false,essence:false,tags:['资料库','学习库'],
    title:'资料库和学习库开了:先领免费的,再分享你的',
@@ -842,7 +842,7 @@ function forumWallet(rows, idn) {
   const spent = idn.points_spent || 0;
   return { points: lv.points, spent, balance: Math.max(0, lv.points - spent), level: lv,
     coupons: (idn.coupons || []).slice(-20).reverse(), trial: trialInfo(idn),
-    rule: '100积分抵1元,兑换1/3/5/10元券,报价时填券码直接减,有效期30天' };
+    rule: '100积分抵1元,兑换1/3/5/10元券,每单限用一张,抵扣不超过订单金额20%(向下取整到元),应付最低1元;券面额超过上限只抵上限,多余面额不找零不退分,建议选合适面额;报价时填券码直接减,有效期30天' };
 }
 function forumBadges(rows, idn) {
   const mine = rows.filter(r => r.author_id === idn.verify_id);
@@ -1539,7 +1539,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -2675,7 +2675,7 @@ const server = http.createServer(async (req, res) => {
       const FAQ = [
         ['怎么认证学校', '校园邮箱验证码自动通过；没有校园邮箱/没连校园网，传学生证等凭证图人工审核；访客可直接进。'],
         ['免费一星期', '学生/准新生/教师/教职工认证通过自动开通7天：资料库积分资料免费解锁+5元新人券，邀请好友再续7天。'],
-        ['积分怎么用', '签到发帖回复攒分，100分抵1元，兑换券下单报价时直接减价。'],
+        ['积分怎么用', '签到发帖回复攒分，100分抵1元，兑换券下单报价时直接减价。每单限用一张积分券，抵扣不超过订单金额20%（向下取整到元），应付最低1元；券面额超过上限只抵上限，多余面额不找零不退分，建议选合适面额。'],
         ['下单多久交付', '下单后客服确认需求与报价，付款后按约定时间交付成品，订单页可看进度。'],
         ['退款', '未开始全额，看样不满意退70%，交付不合格按比例，投诉页提交小黑处理。'],
         ['商家能发帖吗', '商家营业执照审核后挂商家徽章，只能在大论坛发并带广告标识，不能进校内版块冒充学生。']];
@@ -3071,7 +3071,7 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, { ok:true,
         levels: FORUM_LEVELS.map(t => ({ need:t[0], level:t[1], title:t[2], privileges:t[3] })),
         earn: FORUM_EARN.map(e => ({ action:e[0], points:e[1] })),
-        rule:'100积分抵1元,兑换1/3/5/10元券,报价直接减,有效期30天' });
+        rule:'100积分抵1元,兑换1/3/5/10元券,每单限用一张,抵扣不超过订单金额20%(向下取整到元),应付最低1元;券面额超过上限只抵上限,多余面额不找零不退分,建议选合适面额;报价时填券码直接减,有效期30天' });
     }
     if (req.method === 'GET' && path === '/api/forum/wallet') {
       const idn = await requireVerified(req, res, {}); if (!idn) return;
@@ -3096,7 +3096,7 @@ const server = http.createServer(async (req, res) => {
         idn.coupons.push(coupon);
         await saveReview(idn);
         return send(req, res, 201, { ok:true, coupon, balance: forumWallet(await forumAllRows(), idn).balance,
-          detail:'兑换成功,下单报价时把券码发客服,报价直接减'+yuan+'元' });
+          detail:'兑换成功,下单报价时把券码发客服。每单限用一张,抵扣不超过订单20%(向下取整到元),应付最低1元,超额不找零不退分,建议选合适面额' });
       }));
     }
     if (req.method === 'POST' && path === '/api/complaints') {
@@ -3170,6 +3170,9 @@ const server = http.createServer(async (req, res) => {
           if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
           await refreshOrder(o, id);
           let amount = Math.round(Number(input.amount) * 100) / 100;
+          if (!(amount > 0 && amount <= 100000) ||
+              Math.abs(Number(input.amount) * 100 - Math.round(Number(input.amount) * 100)) >= 0.001)
+            return send(req, res, 422, { ok: false, detail: '金额不对' });
           let couponApplied = null;
           const couponCode = clean(input.coupon_code, 40).toUpperCase();
           if (couponCode) {
@@ -3178,13 +3181,17 @@ const server = http.createServer(async (req, res) => {
             const coupon = owner && owner.coupons.find(c => c.code === couponCode);
             if (!coupon || coupon.used || Date.parse(coupon.expires_at) < Date.now())
               return send(req, res, 422, { ok: false, detail: '积分券无效或已用或过期' });
-            amount = Math.max(1, Math.round((amount - coupon.yuan) * 100) / 100);
+            /* 保毛利: 单张券, 抵扣<=订单20%向下取整到元, 应付最低1元, 超额不找零不退分 */
+            const capYuan = Math.floor(amount * 0.2);
+            const appliedYuan = Math.min(coupon.yuan, capYuan, Math.max(0, Math.floor(amount - 1)));
+            if (appliedYuan <= 0)
+              return send(req, res, 422, { ok: false, detail: '这单金额太小,积分券抵扣上限为0元(不超过订单20%),券未使用,请留到金额更大的订单' });
+            amount = Math.max(1, Math.round((amount - appliedYuan) * 100) / 100);
             coupon.used = true; coupon.used_order = id; coupon.used_at = now();
-            await saveReview(owner); couponApplied = coupon;
+            coupon.applied_yuan = appliedYuan; coupon.cap_yuan = capYuan;
+            await saveReview(owner);
+            couponApplied = { code: coupon.code, yuan: coupon.yuan, applied_yuan: appliedYuan, cap_yuan: capYuan };
           }
-          if (!(amount > 0 && amount <= 100000) ||
-              Math.abs(Number(input.amount) * 100 - Math.round(Number(input.amount) * 100)) >= 0.001)
-            return send(req, res, 422, { ok: false, detail: '金额不对' });
           const stage = clean(input.stage, 20) || 'deposit';
           if (!['deposit', 'balance'].includes(stage))
             return send(req, res, 422, { ok: false, detail: '报价阶段不对' });
@@ -3204,9 +3211,9 @@ const server = http.createServer(async (req, res) => {
           o.status = 'quoted'; o.pay_sig = paySig(o);
           /* New stage unpaid: previous stage key must not unlock or block re-issue. */
           delete o.key_hash; delete o.key_enc; o.key_used = false; delete o.notify_id;
-          event(o, 'quoted', '报价 ' + amount + '，应付 ' + o.pay_amount + (couponApplied ? '，积分券-' + couponApplied.yuan + '元' : ''));
+          event(o, 'quoted', '报价 ' + amount + '，应付 ' + o.pay_amount + (couponApplied ? '，积分券抵' + couponApplied.applied_yuan + '元(面额' + couponApplied.yuan + '元,上限' + couponApplied.cap_yuan + '元)' : ''));
           await saveOrder(o);
-          return send(req, res, 200, { ok: true, order: publicOrder(o, false),
+          return send(req, res, 200, { ok: true, order: publicOrder(o, false), coupon: couponApplied, coupon: couponApplied,
             pay_url_params: '?order=' + o.order_id + '&amount=' + o.pay_amount + '&tail=' + tail +
               (o.pay_sig ? '&sig=' + o.pay_sig : '') + '&exp=' + Date.parse(o.pay_expires_at) + '#paykey' });
         }));
