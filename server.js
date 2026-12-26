@@ -5,6 +5,8 @@
    后台：ADMIN_TOKEN 环境变量，请求头 X-Admin-Token。付款单签名：PAY_SIGN_SECRET。
    新单/到账通知：NOTIFY_WEBHOOK_URL（POST JSON，不含联系方式全文）。 */
 const http = require('http');
+const net = require('net');
+const tls = require('tls');
 const crypto = require('crypto');
 const port = process.env.PORT || 3000;
 const ALLOWED = (process.env.ALLOWED_ORIGIN ||
@@ -17,7 +19,35 @@ const ADMIN = process.env.ADMIN_TOKEN || '';
 const SIGN_SECRET = process.env.PAY_SIGN_SECRET || '';
 const WEBHOOK = process.env.NOTIFY_WEBHOOK_URL || '';
 const MJ_KEY = process.env.MAILJET_API_KEY || '';
-const MJ_SECRET = process.env.MAILJET_SECRET_KEY || '';
+const MAIL_PROVIDER = (process.env.MAIL_PROVIDER || '').toLowerCase();
+const AHA_KEY = process.env.AHASEND_API_KEY || '';
+const AHA_ACCT = process.env.AHASEND_ACCOUNT_ID || '';
+const BREVO_KEY = process.env.BREVO_API_KEY || '';
+const MAILEROO_KEY = process.env.MAILEROO_API_KEY || '';
+const ELASTIC_KEY = process.env.ELASTICEMAIL_API_KEY || '';
+const SMTP2GO_KEY = process.env.SMTP2GO_API_KEY || '';
+const MJ_SECRET = process.env.MAILJET_SECRET_KEY || process.env.MAILJET_API_SECRET || '';
+const APPWRITE_ENDPOINT = (process.env.APPWRITE_ENDPOINT || '').replace(/\/+$/, '');
+const APPWRITE_PROJECT = process.env.APPWRITE_PROJECT_ID || '';
+const APPWRITE_ORIGIN = process.env.APPWRITE_ORIGIN || 'https://baoku.cc.cd';
+const MAILTRAP_KEY = process.env.MAILTRAP_API_KEY || '';
+const SENDPULSE_KEY = process.env.SENDPULSE_API_KEY || '';
+const SENDPULSE_ID = process.env.SENDPULSE_CLIENT_ID || '';
+const SENDPULSE_SECRET = process.env.SENDPULSE_CLIENT_SECRET || '';
+const SENDGRID_KEY = process.env.SENDGRID_API_KEY || '';
+const ZEPTO_KEY = process.env.ZEPTOMAIL_API_KEY || '';
+const ZEPTO_HOST = process.env.ZEPTOMAIL_API_HOST || 'https://api.zeptomail.com';
+const MAILERSEND_KEY = process.env.MAILERSEND_API_KEY || '';
+const RESEND_KEY = process.env.RESEND_API_KEY || '';
+const EMAILJS_SERVICE = process.env.EMAILJS_SERVICE_ID || '';
+const EMAILJS_TEMPLATE = process.env.EMAILJS_TEMPLATE_ID || '';
+const EMAILJS_PUBLIC = process.env.EMAILJS_PUBLIC_KEY || '';
+const EMAILJS_PRIVATE = process.env.EMAILJS_PRIVATE_KEY || '';
+const SMTP_HOST = process.env.SMTP_HOST || '';
+const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
+const SMTP_USER = process.env.SMTP_USER || '';
+const SMTP_PASS = process.env.SMTP_PASS || process.env.SMTP_PASSWORD || '';
+const SMTP_SECURE = process.env.SMTP_SECURE; // 1=implicit TLS(465) 0=plain/STARTTLS
 const MAIL_FROM = process.env.MAIL_FROM || 'baoku@baoku.cc.cd';
 const MAIL_FROM_NAME = process.env.MAIL_FROM_NAME || '宝库接单';
 const REQUIRE_EMAIL_CODE = process.env.REQUIRE_EMAIL_CODE === '1';
@@ -153,24 +183,167 @@ async function dropAllSessions(email) {
    限频：同邮箱同用途 60 秒冷却、每天最多 5 封；码 6 位、5 分钟过期、错 5 次作废、只存哈希。
    码存内存：单实例够用，重启后未用码失效需重发（不存明文、不进日志）。 */
 const mailCodes = new Map(); // email|purpose -> {hash,salt,exp,attempts,lastSent,day,count}
-function mailConfigured() { return Boolean(MJ_KEY && MJ_SECRET); }
-async function sendMailjet(to, subject, text) {
-  const r = await fetch('https://api.mailjet.com/v3.1/send', { method: 'POST',
-    headers: { 'Content-Type': 'application/json',
-      Authorization: 'Basic ' + Buffer.from(MJ_KEY + ':' + MJ_SECRET).toString('base64') },
-    body: JSON.stringify({ Messages: [{ From: { Email: MAIL_FROM, Name: MAIL_FROM_NAME },
-      To: [{ Email: to }], Subject: subject, TextPart: text }] }) });
+function mailProvider() {
+  if (MAIL_PROVIDER) return MAIL_PROVIDER;
+  if (APPWRITE_ENDPOINT && APPWRITE_PROJECT) return 'appwrite';
+  if (AHA_KEY && AHA_ACCT) return 'ahasend';
+  if (MAILEROO_KEY) return 'maileroo';
+  if (BREVO_KEY) return 'brevo';
+  if (MAILTRAP_KEY) return 'mailtrap';
+  if (SENDPULSE_KEY || (SENDPULSE_ID && SENDPULSE_SECRET)) return 'sendpulse';
+  if (SENDGRID_KEY) return 'sendgrid';
+  if (ZEPTO_KEY) return 'zeptomail';
+  if (MAILERSEND_KEY) return 'mailersend';
+  if (RESEND_KEY) return 'resend';
+  if (EMAILJS_SERVICE && EMAILJS_TEMPLATE && EMAILJS_PUBLIC) return 'emailjs';
+  if (SMTP_HOST && SMTP_USER && SMTP_PASS) return 'smtp';
+  if (ELASTIC_KEY) return 'elasticemail';
+  if (SMTP2GO_KEY) return 'smtp2go';
+  if (MJ_KEY && MJ_SECRET) return 'mailjet';
+  return '';
+}
+function mailConfigured() { return Boolean(mailProvider()); }
+async function mailPost(url, headers, payload, name) {
+  const r = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(15000),
+    headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+    body: JSON.stringify(payload) });
   const body = await r.text();
-  if (!r.ok) throw new Error('mailjet ' + r.status + ' ' + body.slice(0, 200));
+  let j = null; try { j = JSON.parse(body); } catch (e) {}
+  const failed = j && (j.failed > 0 || (j.failures && j.failures.length) || j.success === false || j.result === false || j.error || (j.errors && j.errors.length));
+  if (!r.ok || failed) throw new Error(name + ' ' + r.status + ' ' + body.slice(0, 200));
   return true;
 }
+async function sendMail(to, subject, text) {
+  const from = MAIL_FROM, name = MAIL_FROM_NAME, prov = mailProvider();
+  if (prov === 'ahasend') return mailPost(
+    'https://api.ahasend.com/v2/accounts/' + AHA_ACCT + '/messages',
+    { Authorization: 'Bearer ' + AHA_KEY },
+    { from: { email: from, name }, recipients: [{ email: to }], subject, text_content: text }, prov);
+  if (prov === 'maileroo') return mailPost('https://smtp.maileroo.com/api/v2/emails',
+    { 'X-Api-Key': MAILEROO_KEY },
+    { from: { address: from, display_name: name }, to: [{ address: to }], subject, plain: text }, prov);
+  if (prov === 'brevo') return mailPost('https://api.brevo.com/v3/smtp/email',
+    { 'api-key': BREVO_KEY },
+    { sender: { email: from, name }, to: [{ email: to }], subject, textContent: text }, prov);
+  if (prov === 'elasticemail') return mailPost('https://api.elasticemail.com/v4/emails/transactional',
+    { 'X-ElasticEmail-ApiKey': ELASTIC_KEY },
+    { Recipients: { To: [to] }, Content: { From: name + ' <' + from + '>', Subject: subject,
+      Body: [{ ContentType: 'PlainText', Content: text }] } }, prov);
+  if (prov === 'smtp2go') return mailPost('https://api.smtp2go.com/v3/email/send',
+    { 'X-Smtp2go-Api-Key': SMTP2GO_KEY },
+    { sender: name + ' <' + from + '>', to: [to], subject, text_body: text }, prov);
+  if (prov === 'mailjet') return mailPost('https://api.mailjet.com/v3.1/send',
+    { Authorization: 'Basic ' + Buffer.from(MJ_KEY + ':' + MJ_SECRET).toString('base64') },
+    { Messages: [{ From: { Email: from, Name: name }, To: [{ Email: to }], Subject: subject, TextPart: text }] }, prov);
+  if (prov === 'mailtrap') return mailPost('https://send.api.mailtrap.io/api/send',
+    { Authorization: 'Bearer ' + MAILTRAP_KEY },
+    { from: { email: from, name }, to: [{ email: to }], subject, text }, prov);
+  if (prov === 'sendpulse') {
+    let token = SENDPULSE_KEY;
+    if (!token) {
+      const r = await fetch('https://api.sendpulse.com/oauth/access_token', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ grant_type: 'client_credentials', client_id: SENDPULSE_ID, client_secret: SENDPULSE_SECRET }) });
+      const j = await r.json().catch(() => null);
+      if (!r.ok || !j || !j.access_token) throw new Error('sendpulse oauth ' + r.status);
+      token = j.access_token;
+    }
+    return mailPost('https://api.sendpulse.com/smtp/emails', { Authorization: 'Bearer ' + token },
+      { email: { subject, text, html: Buffer.from('<p>' + text + '</p>').toString('base64'),
+        from: { name, email: from }, to: [{ email: to }] } }, prov);
+  }
+  if (prov === 'sendgrid') return mailPost('https://api.sendgrid.com/v3/mail/send',
+    { Authorization: 'Bearer ' + SENDGRID_KEY },
+    { personalizations: [{ to: [{ email: to }] }], from: { email: from, name }, subject,
+      content: [{ type: 'text/plain', value: text }] }, prov);
+  if (prov === 'zeptomail') return mailPost(ZEPTO_HOST.replace(/\/+$/, '') + '/v1.1/email',
+    { Authorization: 'Zoho-enczapikey ' + ZEPTO_KEY },
+    { from: { address: from, name }, to: [{ email_address: { address: to } }], subject, textbody: text }, prov);
+  if (prov === 'mailersend') return mailPost('https://api.mailersend.com/v1/email',
+    { Authorization: 'Bearer ' + MAILERSEND_KEY },
+    { from: { email: from, name }, to: [{ email: to }], subject, text }, prov);
+  if (prov === 'resend') return mailPost('https://api.resend.com/emails',
+    { Authorization: 'Bearer ' + RESEND_KEY },
+    { from: name + ' <' + from + '>', to: [to], subject, text }, prov);
+  if (prov === 'emailjs') return mailPost('https://api.emailjs.com/api/v1.0/email/send', {},
+    Object.assign({ service_id: EMAILJS_SERVICE, template_id: EMAILJS_TEMPLATE, user_id: EMAILJS_PUBLIC,
+      template_params: { to_email: to, email: to, subject, message: text, from_name: name } },
+      EMAILJS_PRIVATE ? { accessToken: EMAILJS_PRIVATE } : {}), prov);
+  if (prov === 'smtp') return smtpSend(to, subject, text);
+  throw new Error('no mail provider configured');
+}
+/* Generic SMTP (465 implicit TLS / 587 STARTTLS / plain for local test SMTP_SECURE=0).
+   Unlocks Gmail app-password, Zoho, SendPulse/ZeptoMail/Mailtrap SMTP credentials. */
+function smtpSend(to, subject, text) {
+  return new Promise((resolve, reject) => {
+    const secure = SMTP_SECURE != null ? SMTP_SECURE === '1' : SMTP_PORT === 465;
+    let sock = secure ? tls.connect(SMTP_PORT, SMTP_HOST, { servername: SMTP_HOST })
+                      : net.connect(SMTP_PORT, SMTP_HOST);
+    let buf = '', step = 0, upgraded = secure;
+    const timer = setTimeout(() => { sock.destroy(); reject(new Error('smtp timeout')); }, 20000);
+    const done = err => { clearTimeout(timer); try { sock.end(); } catch (e) {} err ? reject(err) : resolve(true); };
+    const cmd = c => sock.write(c + '\r\n');
+    const b64 = v => Buffer.from(String(v)).toString('base64');
+    const mime = 'From: =?UTF-8?B?' + b64(MAIL_FROM_NAME) + '?= <' + MAIL_FROM + '>\r\nTo: <' + to +
+      '>\r\nSubject: =?UTF-8?B?' + b64(subject) + '?=\r\nMIME-Version: 1.0\r\n' +
+      'Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n' +
+      b64(text).replace(/(.{76})/g, '$1\r\n') + '\r\n.\r\n';
+    function onData(d) {
+      buf += d.toString();
+      let m;
+      while ((m = buf.match(/^(\d{3}) ([^\r\n]*)\r\n/))) {
+        const code = Number(m[1]); buf = buf.slice(m[0].length);
+        if (code >= 400) return done(new Error('smtp ' + code + ' ' + m[2].slice(0, 120)));
+        if (step === 0) { step = 1; cmd('EHLO baoku.cc.cd'); }
+        else if (step === 1) {
+          if (!upgraded && SMTP_SECURE !== '0') { step = 2; cmd('STARTTLS'); }
+          else { step = 3; cmd('AUTH LOGIN'); }
+        } else if (step === 2) {
+          sock.removeListener('data', onData);
+          sock = tls.connect({ socket: sock, servername: SMTP_HOST }, () => { upgraded = true; step = 1; buf = ''; sock.on('data', onData); cmd('EHLO baoku.cc.cd'); });
+          sock.on('error', done);
+        } else if (step === 3) { step = 4; cmd(b64(SMTP_USER)); }
+        else if (step === 4) { step = 5; cmd(b64(SMTP_PASS)); }
+        else if (step === 5) { step = 6; cmd('MAIL FROM:<' + MAIL_FROM + '>'); }
+        else if (step === 6) { step = 7; cmd('RCPT TO:<' + to + '>'); }
+        else if (step === 7) { step = 8; cmd('DATA'); }
+        else if (step === 8) { step = 9; sock.write(mime); }
+        else if (step === 9) { step = 10; cmd('QUIT'); }
+        else if (step === 10) return done(null);
+      }
+    }
+    sock.on('data', onData);
+    sock.on('error', done);
+  });
+}
+/* Appwrite Cloud Email OTP: no sending domain / no card; Appwrite mails the 6-digit
+   code itself, we only keep the returned token id and verify via sessions/token. */
+async function appwriteSendCode(email) {
+  const r = await fetch(APPWRITE_ENDPOINT + '/account/tokens/email', { method: 'POST', signal: AbortSignal.timeout(15000),
+    headers: { 'Content-Type': 'application/json', 'X-Appwrite-Project': APPWRITE_PROJECT, Origin: APPWRITE_ORIGIN },
+    body: JSON.stringify({ userId: 'u' + crypto.randomBytes(10).toString('hex'), email }) });
+  const j = await r.json().catch(() => null);
+  if (!r.ok || !j || !(j.$id || j.userId)) throw new Error('appwrite send ' + r.status);
+  return j.$id || j.userId;
+}
+async function appwriteVerify(tokenId, code) {
+  for (const body of [{ tokenId, secret: String(code || '').trim() }, { userId: tokenId, secret: String(code || '').trim() }]) {
+    const r = await fetch(APPWRITE_ENDPOINT + '/account/sessions/token', { method: 'POST', signal: AbortSignal.timeout(15000),
+      headers: { 'Content-Type': 'application/json', 'X-Appwrite-Project': APPWRITE_PROJECT, Origin: APPWRITE_ORIGIN },
+      body: JSON.stringify(body) });
+    if (r.ok) return true;
+    if (r.status !== 400) return false;
+  }
+  return false;
+}
 function codeKey(email, purpose) { return email + '|' + purpose; }
-function verifyCode(email, purpose, code) {
+async function verifyCode(email, purpose, code) {
   const rec = mailCodes.get(codeKey(email, purpose));
   if (!rec || rec.exp < Date.now()) return false;
   if (rec.attempts >= 5) { mailCodes.delete(codeKey(email, purpose)); return false; }
   rec.attempts++;
-  const ok = safeEq(sha(rec.salt + ':' + String(code || '').trim()), rec.hash);
+  const ok = rec.appwriteToken ? await appwriteVerify(rec.appwriteToken, code)
+    : safeEq(sha(rec.salt + ':' + String(code || '').trim()), rec.hash);
   if (ok) mailCodes.delete(codeKey(email, purpose));
   return ok;
 }
@@ -248,7 +421,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (path === '/health' || path === '/api/health')) {
       return send(req, res, 200, { ok: true, status: 'ok', service: 'order-api',
         db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN), sign: Boolean(SIGN_SECRET),
-        mail: mailConfigured(),
+        mail: mailConfigured(), mail_provider: mailProvider() || null,
         features: ['auth', 'email-code', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
@@ -295,10 +468,14 @@ const server = http.createServer(async (req, res) => {
           // 防枚举：reset 只给已注册邮箱真发，register 只给未注册真发，对外口径一致
           const exists = Boolean(await getUser(email));
           const shouldSend = purpose === 'reset' ? exists : !exists;
-          if (shouldSend) {
+          if (shouldSend && mailProvider() === 'appwrite') {
+            const tokenId = await appwriteSendCode(email);
+            mailCodes.set(key, { appwriteToken: tokenId, exp: t + 900000,
+              attempts: 0, lastSent: t, day, count: count + 1 });
+          } else if (shouldSend) {
             const code = String(crypto.randomInt(100000, 1000000));
             const salt = crypto.randomBytes(8).toString('hex');
-            await sendMailjet(email, '宝库接单验证码：' + code,
+            await sendMail(email, '宝库接单验证码：' + code,
               '你的验证码是 ' + code + '，5分钟内有效。不是你本人操作请忽略，不要把验证码告诉任何人。');
             mailCodes.set(key, { hash: sha(salt + ':' + code), salt, exp: t + 300000,
               attempts: 0, lastSent: t, day, count: count + 1 });
@@ -306,7 +483,7 @@ const server = http.createServer(async (req, res) => {
             mailCodes.set(key, { hash: '', salt: '', exp: 0, attempts: 99, lastSent: t, day, count: count + 1 });
           }
           return send(req, res, 200, { ok: true, mail_configured: true,
-            detail: '如邮箱可用，验证码已发送，5分钟内有效' });
+            detail: '如邮箱可用，验证码已发送，' + (mailProvider() === 'appwrite' ? '15' : '5') + '分钟内有效' });
         } catch (e) { console.error('send-code', e.message);
           return send(req, res, 502, { ok: false, mail_configured: true,
             detail: '验证码发送失败（发信服务审核或配置未就绪），请稍后再试' }); }
@@ -321,7 +498,7 @@ const server = http.createServer(async (req, res) => {
         if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
           return send(req, res, 422, { ok: false, detail: '邮箱格式不对' });
         if (np.length < 8) return send(req, res, 422, { ok: false, detail: '新密码至少8位' });
-        if (!verifyCode(email, 'reset', input.code))
+        if (!await verifyCode(email, 'reset', input.code))
           return send(req, res, 401, { ok: false, detail: '验证码不对或已过期，请重新发送' });
         try {
           const u = await getUser(email);
@@ -347,7 +524,7 @@ const server = http.createServer(async (req, res) => {
           return send(req, res, 422, { ok: false, detail: '手机号格式不对' });
         try {
           if (path.endsWith('register')) {
-            if ((REQUIRE_EMAIL_CODE || input.code) && !verifyCode(email, 'register', input.code))
+            if ((REQUIRE_EMAIL_CODE || input.code) && !await verifyCode(email, 'register', input.code))
               return send(req, res, 401, { ok: false, detail: '邮箱验证码不对或已过期，请重新发送' });
             const salt = crypto.randomBytes(16).toString('hex');
             if (!await createUser(email, salt, hashPass(pass, salt), phone))
