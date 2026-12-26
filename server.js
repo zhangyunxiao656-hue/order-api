@@ -154,9 +154,9 @@ function readBody(req, res, limit, cb) {
   req.setEncoding('utf8');
   req.setTimeout(20000, () => { if (!over) { over = true; req.destroy(); } });
   const run = v => { try { const r = cb(v);
-    if (r && r.catch) r.catch(e => { console.error('api error', e && e.message);
+    if (r && r.catch) r.catch(e => { console.error('api error', e && e.message, 'status=' + (e && e.status != null ? e.status : '-'), 'table=' + ((e && e.table) || '-'));
       if (res && !res.headersSent) send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' }); });
-  } catch (e) { console.error('api error', e && e.message);
+  } catch (e) { console.error('api error', e && e.message, 'status=' + (e && e.status != null ? e.status : '-'), 'table=' + ((e && e.table) || '-'));
     if (res && !res.headersSent) send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' }); } };
   req.on('data', c => { bytes += Buffer.byteLength(c); if (bytes > limit && !over) { over = true; run('__too_large__'); req.destroy(); return; } d += c; });
   req.on('error', () => { if (!over) { over = true; run(null); } });
@@ -177,23 +177,75 @@ function notify(event, order) {
 }
 
 /* ---- Supabase REST ---- */
+/* sb 错误统一带 status/table/op/code 进日志与 Error 属性，上层 catch 成 503 时
+   不再只剩一句无细节的 message。只记 PostgREST 的 code/message（截断），
+   不记 details 与请求行数据，避免把用户数据写进日志。 */
+function sbErr(table, op, status, body) {
+  const code = body && typeof body === 'object' ? String(body.code || '').slice(0, 40) : '';
+  const msg = body && typeof body === 'object' ? String(body.message || '').slice(0, 200) : '';
+  const e = new Error(table + ' ' + op + ' ' + status + (code ? ' ' + code : '') + (msg ? ': ' + msg : ''));
+  e.status = status; e.table = table; e.op = op; e.code = code || null;
+  console.error('sb error', JSON.stringify({ table, op, status, code: code || null, message: msg || null }));
+  return e;
+}
 async function sb(path, opts) {
-  const r = await fetch(SB_URL + '/rest/v1/' + path, Object.assign({ signal: AbortSignal.timeout(10000) }, opts, {
-    headers: Object.assign({ apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY,
-      'Content-Type': 'application/json' }, (opts && opts.headers) || {}) }));
-  const text = await r.text();
-  let body = null; try { body = text ? JSON.parse(text) : null; } catch (e) {}
-  return { status: r.status, body };
+  try {
+    const r = await fetch(SB_URL + '/rest/v1/' + path, Object.assign({ signal: AbortSignal.timeout(10000) }, opts, {
+      headers: Object.assign({ apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY,
+        'Content-Type': 'application/json' }, (opts && opts.headers) || {}) }));
+    const text = await r.text();
+    let body = null; try { body = text ? JSON.parse(text) : null; } catch (e) {}
+    return { status: r.status, body };
+  } catch (e) { /* 网络/超时：无 HTTP status，记 0 并带 cause code，仍原样抛给上层 */
+    if (!e.status) {
+      e.status = 0; e.table = String(path).split('?')[0].slice(0, 60);
+      e.op = (opts && opts.method) || 'GET';
+      console.error('sb error', JSON.stringify({ table: e.table, op: e.op, status: 0,
+        code: (e.cause && e.cause.code) || e.name || null,
+        message: String(e.message || e).slice(0, 200) }));
+    }
+    throw e;
+  }
 }
 async function sbUpsert(table, row, conflict) {
   const r = await sb(table + '?on_conflict=' + conflict, { method: 'POST',
     headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(row) });
-  if (r.status >= 300) throw new Error(table + ' upsert ' + r.status);
+  if (r.status >= 300) throw sbErr(table, 'upsert', r.status, r.body);
 }
 async function sbSelect(table, query) {
   const r = await sb(table + '?' + query);
-  if (r.status !== 200) throw new Error(table + ' select ' + r.status);
+  if (r.status !== 200) throw sbErr(table, 'select', r.status, r.body);
   return Array.isArray(r.body) ? r.body : [];
+}
+/* health 真探 DB：轻量 select limit=1，3s 超时，结果缓存 30s 且并发合并，
+   健康检查高频打也不会把 Supabase 打爆；失败结果同样缓存，恢复最迟 30s 后可见。
+   内存模式是本地有意配置，不算故障（db_ok=true, db_ms=0）。 */
+let dbProbeCache = { at: 0, result: null };
+let dbProbeInflight = null;
+async function probeDb() {
+  if (!USE_SB) return { db_ok: true, db_ms: 0, db_status: null, db_error: null };
+  if (dbProbeCache.result && Date.now() - dbProbeCache.at < 30000) return dbProbeCache.result;
+  if (dbProbeInflight) return dbProbeInflight;
+  dbProbeInflight = (async () => {
+    const t0 = Date.now(); let result;
+    try {
+      const r = await sb('shop_orders?select=order_id&limit=1', { signal: AbortSignal.timeout(3000) });
+      const ms = Date.now() - t0;
+      if (r.status === 200) result = { db_ok: true, db_ms: ms, db_status: 200, db_error: null };
+      else {
+        const code = r.body && typeof r.body === 'object' ? String(r.body.code || '').slice(0, 40) : '';
+        console.error('health db probe fail', JSON.stringify({ status: r.status, code: code || null, ms }));
+        result = { db_ok: false, db_ms: ms, db_status: r.status,
+          db_error: 'http_' + r.status + (code ? '_' + code : '') };
+      }
+    } catch (e) {
+      result = { db_ok: false, db_ms: Date.now() - t0, db_status: 0,
+        db_error: e && e.name === 'TimeoutError' ? 'timeout' : 'network' };
+    }
+    dbProbeCache = { at: Date.now(), result };
+    return result;
+  })();
+  try { return await dbProbeInflight; } finally { dbProbeInflight = null; }
 }
 
 /* ---- users / sessions ---- */
@@ -1684,12 +1736,17 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET' && (path === '/health' || path === '/api/health')) {
-      return send(req, res, 200, { ok: true, status: 'ok', service: 'order-api',
-        db: USE_SB ? 'supabase' : 'memory', admin: Boolean(ADMIN || ADMIN_EMAILS.length), sign: Boolean(SIGN_SECRET),
+      const probe = await probeDb();
+      /* HTTP 恒 200：平台部署/liveness 健康检查只看状态码，DB 故障若回 503
+         会触发重启循环/部署判定失败，反而掩盖真因；故障如实写 body
+         ok:false + status:'degraded' + db_ok/db_ms/db_status/db_error，监控须读 body。 */
+      return send(req, res, 200, { ok: probe.db_ok, status: probe.db_ok ? 'ok' : 'degraded', service: 'order-api',
+        db: USE_SB ? 'supabase' : 'memory',
+        db_ok: probe.db_ok, db_ms: probe.db_ms, db_status: probe.db_status, db_error: probe.db_error, admin: Boolean(ADMIN || ADMIN_EMAILS.length), sign: Boolean(SIGN_SECRET),
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -3712,7 +3769,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
     }
     return send(req, res, 404, { ok: false, detail: 'not found' });
   } catch (e) {
-    console.error('api error', e.message);
+    console.error('api error', e.message, 'status=' + (e.status != null ? e.status : '-'), 'table=' + (e.table || '-'));
     return send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' });
   }
 });
