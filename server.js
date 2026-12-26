@@ -8,6 +8,7 @@ const http = require('http');
 const net = require('net');
 const tls = require('tls');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const port = process.env.PORT || 3000;
 const ALLOWED = (process.env.ALLOWED_ORIGIN ||
   'https://zhangyunxiao656-hue.github.io,https://baoku.cc.cd,https://strong-halva-4a24c3.netlify.app,http://localhost:8000,http://127.0.0.1:8000')
@@ -74,7 +75,7 @@ const MAX_FILE = 3 * 1024 * 1024;
 
 const mem = { users: new Map(), sessions: new Map(), orders: new Map(), files: new Map(), reviews: [] };
 const payEvents = [];
-let reviewsCache = { at: 0, rows: null }; // recent alipay-notify attempts, newest first, cap 100, no secrets
+let reviewsCache = { at: 0, rows: null }; let reviewsInflight = null; // payEvents below: recent alipay-notify attempts
 function recordPayEvent(e){ payEvents.unshift(Object.assign({at:new Date().toISOString()},e)); if(payEvents.length>100)payEvents.length=100; }
 let seq = 1;
 setInterval(() => { const t = Date.now();
@@ -106,12 +107,22 @@ function cors(req, res) {
 }
 function send(req, res, status, body) {
   cors(req, res);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+  let payload = Buffer.from(JSON.stringify(body));
+  const hdrs = {};
+  /* perf: 列表类 JSON 18-22KB 无压缩是主要传输成本; 1KB-256KB 且客户端支持才 gzip,
+     大文件 base64 不压缩避免同步阻塞事件循环 */
+  if (payload.length > 1024 && payload.length < 262144 &&
+      /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+    payload = zlib.gzipSync(payload, { level: 6 });
+    hdrs['Content-Encoding'] = 'gzip'; hdrs['Vary'] = 'Origin, Accept-Encoding';
+  }
+  hdrs['Content-Length'] = payload.length;
+  res.writeHead(status, Object.assign(hdrs, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
     'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
-    'X-Permitted-Cross-Domain-Policies': 'none', 'Cross-Origin-Opener-Policy': 'same-origin' });
-  res.end(JSON.stringify(body));
+    'X-Permitted-Cross-Domain-Policies': 'none', 'Cross-Origin-Opener-Policy': 'same-origin' }));
+  res.end(payload);
 }
 function clean(v, max) { return String(v == null ? '' : v).trim().slice(0, max); }
 function now() { return new Date().toISOString(); }
@@ -121,7 +132,6 @@ function safeEq(a, b) {
   const y = crypto.createHash('sha256').update(String(b)).digest();
   return crypto.timingSafeEqual(x, y);
 }
-function validIp(v) { return net.isIP(String(v || '').replace(/^::ffff:/, '')) > 0; }
 function rateLimited(req, limit, bucket) {
   const ip = (bucket || 'general') + '|' + clientIp(req);
   const t = Date.now();
@@ -158,7 +168,13 @@ function readBody(req, res, limit, cb) {
       if (res && !res.headersSent) send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' }); });
   } catch (e) { console.error('api error', e && e.message, 'status=' + (e && e.status != null ? e.status : '-'), 'table=' + ((e && e.table) || '-'));
     if (res && !res.headersSent) send(req, res, 503, { ok: false, detail: '服务暂时不可用，请稍后再试' }); } };
-  req.on('data', c => { bytes += Buffer.byteLength(c); if (bytes > limit && !over) { over = true; run('__too_large__'); req.destroy(); return; } d += c; });
+  req.on('data', c => { bytes += Buffer.byteLength(c);
+    if (bytes > limit && !over) { over = true; d = '';
+      if (res && !res.headersSent) { res.on('finish', () => req.destroy());
+        send(req, res, 413, { ok: false, detail: '提交内容太大，请减小后重试' }); }
+      else req.destroy();
+      return; }
+    if (!over) d += c; });
   req.on('error', () => { if (!over) { over = true; run(null); } });
   req.on('end', () => { if (over) return; try { const v = d ? JSON.parse(d) : {};
     run(v && typeof v === 'object' && !Array.isArray(v) ? v : null); } catch (e) { run(null); } });
@@ -249,7 +265,6 @@ async function probeDb() {
 }
 
 /* ---- users / sessions ---- */
-function hashPass(p, salt) { return crypto.scryptSync(p, salt, 64).toString('hex'); }
 function hashPassAsync(p, salt) { return new Promise((resolve, reject) =>
   crypto.scrypt(p, salt, 64, (e, k) => e ? reject(e) : resolve(k.toString('hex')))); }
 async function getUser(email) {
@@ -439,7 +454,7 @@ async function sendMail(to, subject, text, provOverride, timeoutMs, html) {
   if (prov === 'sendpulse') {
     let token = SENDPULSE_KEY;
     if (!token) {
-      const r = await fetch('https://api.sendpulse.com/oauth/access_token', { method: 'POST', signal: AbortSignal.timeout(timeoutMs || 6000), signal: AbortSignal.timeout(timeoutMs || 6000), signal: AbortSignal.timeout(timeoutMs || 6000), signal: AbortSignal.timeout(timeoutMs || 6000), signal: AbortSignal.timeout(timeoutMs || 6000), signal: AbortSignal.timeout(timeoutMs || 6000),
+      const r = await fetch('https://api.sendpulse.com/oauth/access_token', { method: 'POST', signal: AbortSignal.timeout(timeoutMs || 6000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ grant_type: 'client_credentials', client_id: SENDPULSE_ID, client_secret: SENDPULSE_SECRET }) });
       const j = await r.json().catch(() => null);
@@ -633,11 +648,17 @@ async function saveReview(r) {
 }
 async function listReviews(approvedOnly) {
   if (!USE_SB) return mem.reviews.filter(r => !approvedOnly || r.approved);
-  if (!approvedOnly && reviewsCache.rows && Date.now() - reviewsCache.at < 2000) return reviewsCache.rows;
-  const rows = await sbSelect('shop_reviews', 'select=data' + (approvedOnly ? '&approved=eq.true' : '') + '&limit=1000');
-  const out = rows.map(r => r.data);
-  if (!approvedOnly) reviewsCache = { at: Date.now(), rows: out };
-  return out;
+  /* perf: 全表 jsonb 是论坛/资料/排行榜共同底座; 8s 缓存+并发合并, 本机写 saveReview 立即失效,
+     跨实例最迟 8s 可见。approvedOnly 从同一缓存过滤, 不再单独查库。 */
+  if (!reviewsCache.rows || Date.now() - reviewsCache.at >= 8000) {
+    if (!reviewsInflight) reviewsInflight = (async () => {
+      const rows = await sbSelect('shop_reviews', 'select=data&limit=1000');
+      reviewsCache = { at: Date.now(), rows: rows.map(r => r.data) };
+      return reviewsCache.rows;
+    })().finally(() => { reviewsInflight = null; });
+    await reviewsInflight;
+  }
+  return approvedOnly ? reviewsCache.rows.filter(r => r.approved) : reviewsCache.rows;
 }
 function publicOrder(o, full) {
   const out = { order_id: o.order_id, status: o.status, status_label: LABELS[o.status] || o.status,
@@ -689,21 +710,21 @@ function slotReserved(x,t){ if(!x.pay_amount) return false; if(x.status==='quote
 
 /* auto-quote-20261226: 建单即按起步价x档位自动报价, 定金50%带尾数出付款单, 不等人工 */
 const SERVICE_PRICES = { '简历/求职材料':20,'简历制作':20,'翻译/英语':20,'翻译':20,
-  '论文成稿修改与排版':25,'论文成稿':25,'PPT/视频':30,'PPT制作':30,'PPT 制作':30,
+  '论文成稿修改与排版':25,'论文成稿':25,'论文辅导与排版':25,'PPT/视频':30,'PPT制作':30,'PPT 制作':30,
   '平面设计':30,'CAD 制图':60,'CAD制图':60,'视频制作':60,'电路/PCB制作':80,
   '电路 / PCB 制作':80,'网站制作':100,'3D 建模':100,'3D建模':100,
   'Unity 制作':120,'Unity制作':120,'虚幻引擎 (UE) 制作':150,'UE 制作':150,'UE制作':150 };
 function tierMult(tier){ const s=String(tier||'');
   if(/×\s*2(\.0)?/.test(s)||/x\s*2(\.0)?/i.test(s)) return 2;
   if(/×\s*1\.5/.test(s)||/x\s*1\.5/i.test(s)) return 1.5; return 1; }
-async function autoQuoteOrder(o){
+async function autoQuoteOrder(o, allHint){
   if(!o || o.status!=='pending_clarify') return false;
   const base = SERVICE_PRICES[String(o.service_type||'').trim()];
   if(!base) return false;
   const total = Math.round(base*tierMult(o.tier)*100)/100;
   const deposit = Math.round(total*50)/100;
   const t = Date.now();
-  const all = await listOrders(); await closeExpiredOrders(all);
+  const all = allHint || await listOrders(); await closeExpiredOrders(all);
   const used = new Set(all.filter(x=>x.order_id!==o.order_id && slotReserved(x,t))
     .map(x=>Math.round(x.pay_amount*100)));
   let tail=1; while(tail<=99 && used.has(Math.round(deposit*100)+tail)) tail++;
@@ -847,8 +868,10 @@ function leaderboardData(rows, meId){
   const users=rows.filter(r=>r.type==='forum_verify'&&r.status==='approved'
     && identityOf(r)!=='official' && identityOf(r)!=='visitor'
     && r.nickname && r.nickname!=='宝库官方' && r.school);
+  const byAuthor=new Map();
+  for(const r of rows){ if(!r.author_id) continue; const a=byAuthor.get(r.author_id); if(a)a.push(r); else byAuthor.set(r.author_id,[r]); }
   const ranked=users.map(u=>{
-    const mine=rows.filter(r=>r.author_id===u.verify_id);
+    const mine=byAuthor.get(u.verify_id)||[];
     const posts=mine.filter(r=>r.type==='forum_post'&&r.approved&&!r.anonymous&&r.scope!=='lan');
     const replies=mine.filter(r=>r.type==='forum_reply'&&r.approved&&postAuthor[r.post_id]!==u.verify_id);
     const resources=mine.filter(r=>r.type==='forum_resource'&&r.approved);
@@ -1777,7 +1800,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1'], time: now() });
+        features: ['auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','perf-gzip-cache-v1','body-413-v1'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -1925,7 +1948,7 @@ const server = http.createServer(async (req, res) => {
           const u = await getUser(email);
           if (!u) return send(req, res, 401, { ok: false, detail: '验证码不对或已过期，请重新发送' });
           const salt = crypto.randomBytes(16).toString('hex');
-          await updateUser(email, { salt, hash: hashPass(np, salt) });
+          await updateUser(email, { salt, hash: await hashPassAsync(np, salt) });
           await dropAllSessions(email);
           return send(req, res, 200, { ok: true, detail: '密码已重置，请用新密码登录' });
         } catch (e) { console.error('forgot', e.message);
@@ -1949,7 +1972,7 @@ const server = http.createServer(async (req, res) => {
             if ((REQUIRE_EMAIL_CODE || mailConfigured() || input.code) && !await verifyCode(email, 'register', input.code))
               return send(req, res, 401, { ok: false, detail: '邮箱验证码不对或已过期，请重新发送' });
             const salt = crypto.randomBytes(16).toString('hex');
-            if (!await createUser(email, salt, hashPass(pass, salt), phone))
+            if (!await createUser(email, salt, await hashPassAsync(pass, salt), phone))
               return send(req, res, 409, { ok: false, detail: '这个邮箱注册过啦，直接登录吧' });
           } else {
             const lf = (loginFails.get(email) || []).filter(x => Date.now() - x < 600000);
@@ -1994,7 +2017,7 @@ const server = http.createServer(async (req, res) => {
         const np = String(input.new_password || '');
         if (np.length < 8 || np.length > 128) return send(req, res, 422, { ok: false, detail: '新密码8到128位' });
         const salt = crypto.randomBytes(16).toString('hex');
-        await updateUser(email, { salt, hash: hashPass(np, salt) });
+        await updateUser(email, { salt, hash: await hashPassAsync(np, salt) });
         await dropOtherSessions(req, email);
         return send(req, res, 200, { ok: true });
       });
@@ -2043,9 +2066,11 @@ const server = http.createServer(async (req, res) => {
           return send(req, res, 422, { ok: false, detail: '科目、联系方式（至少5位）、需求说明（至少20字）必填' });
         const rawClientKey = clean(input.idempotency_key || input.client_key, 5000);
         const clientKey = rawClientKey ? sha(rawClientKey) : '';
+        let allHint = null;
         if (clientKey) {
-          const dup = (await listOrders(o => o.client_key === clientKey &&
-            (o.contact === contact || (userEmail && o.user_email === userEmail))))[0];
+          const allOrders = await listOrders(); allHint = allOrders;
+          const dup = allOrders.filter(o => o.client_key === clientKey &&
+            (o.contact === contact || (userEmail && o.user_email === userEmail)))[0];
           if (dup) { const ph=sha([subject,contact,requirements,clean(input.service_type,100),clean(input.tier,100)].join('|'));
             if(dup.payload_hash && dup.payload_hash!==ph) return send(req,res,409,{ok:false,detail:'幂等键已用但下单参数不同,请换新幂等键重新下单',order_id:dup.order_id});
             await autoQuoteOrder(dup);
@@ -2061,7 +2086,7 @@ const server = http.createServer(async (req, res) => {
           client_key: clientKey || null, payload_hash: sha([subject,contact,requirements,clean(input.service_type,100),clean(input.tier,100)].join('|')), site_id:'baoku', pay_account_id:null, version:1, pay_status:null, status: 'pending_clarify', createdAt: now(), events: [] };
         event(o, 'created', '已提交');
         await saveOrder(o);
-        await autoQuoteOrder(o);
+        await autoQuoteOrder(o, allHint);
         notify('order_created', o);
         return send(req, res, 201, { ok: true, order_id: o.order_id, status: o.status,
           status_label: LABELS[o.status], order: publicOrder(o, false) });
@@ -2623,16 +2648,19 @@ const server = http.createServer(async (req, res) => {
       const cat = clean(url.searchParams.get('category'), 20);
       if (cat) posts = posts.filter(r => (r.category || '交流') === cat);
       const sort = url.searchParams.get('sort') || 'new';
-      const rc = r => replies.filter(x => x.post_id === r.post_id).length;
+      const replyStat = new Map();
+      for (const x of replies) { const st = replyStat.get(x.post_id) || { n: 0, last: '' };
+        st.n++; if (String(x.createdAt) > st.last) st.last = x.createdAt; replyStat.set(x.post_id, st); }
+      const rc = r => (replyStat.get(r.post_id) || {}).n || 0;
       if (sort === 'essence') posts = posts.filter(r => r.essence);
       posts.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) ||
         (sort === 'hot' || sort === 'essence' ? forumHeat(b, rc(b)) - forumHeat(a, rc(a)) : 0) ||
         String(b.createdAt).localeCompare(String(a.createdAt)));
       const total = posts.length;
       return send(req, res, 200, { ok: true, scope, total, posts: posts.slice(offset, offset + limit)
-        .map(r => { const rs = replies.filter(x => x.post_id === r.post_id);
-          const p = forumPublic(r, rs.length, true);
-          p.last_reply_at = rs.length ? rs.map(x => x.createdAt).sort().pop() : r.createdAt;
+        .map(r => { const st = replyStat.get(r.post_id);
+          const p = forumPublic(r, st ? st.n : 0, true);
+          p.last_reply_at = st ? st.last : r.createdAt;
           return p; }) });
     }
     if (req.method === 'POST' && path === '/api/forum/posts') {
@@ -2797,10 +2825,12 @@ const server = http.createServer(async (req, res) => {
       const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
       const cstDay = t => new Date(Date.parse(t || '') + 8 * 3600000).toISOString().slice(0, 10);
       const reps = rows.filter(r => r.type === 'forum_reply' && r.approved);
+      const repsByPost = new Map();
+      for (const x of reps) { const a = repsByPost.get(x.post_id); if (a) a.push(x); else repsByPost.set(x.post_id, [x]); }
       const seedRows = await forumAllRows();
       const posts = rows.filter(r => r.type === 'forum_post' && r.approved && r.scope !== 'lan')
         .concat(POST_SEED.map(x => { const c = seedPost(x.post_id); c.liked_by = seedLikes(seedRows, x.post_id); return c; }))
-        .map(r => { const rs = reps.filter(x => x.post_id === r.post_id);
+        .map(r => { const rs = repsByPost.get(r.post_id) || [];
           const uniq = new Set(rs.filter(x => cstDay(x.createdAt) === today).map(x => x.author_id || x.nickname)).size;
           return { r, score: uniq * 4 + rs.length + (r.liked_by || []).length * 2 + (cstDay(r.createdAt) === today ? 2 : 0), rc: rs.length }; })
         .sort((a, b) => b.score - a.score).slice(0, 10);
@@ -3597,7 +3627,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
       const f = await getFile(decodeURIComponent(mFileEarly[2]));
       if (!f || f.order_id !== oid) return send(req, res, 404, { ok: false, detail: '文件不存在' });
       const admin = isAdmin(req);
-      if (!admin && !await canAccess(req, o, url.searchParams.get('contact')))
+      if (!admin && !await canAccess(req, o, (req.headers['x-baoku-contact'] || url.searchParams.get('contact'))))
         return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
       if (f.kind === 'delivery' && !admin && o.status !== 'unlocked' && o.status !== 'delivered')
         return send(req, res, 403, { ok: false, detail: '付清尾款并用密钥解锁后才能下载交付文件' });
@@ -3616,7 +3646,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
       if (req.method === 'GET' && !action && o.status === 'pending_clarify')
         await withPayLock(async () => { await refreshOrder(o, id); await autoQuoteOrder(o); });
       if (req.method === 'GET' && !action) {
-        if (!await canAccess(req, o, url.searchParams.get('contact')))
+        if (!await canAccess(req, o, (req.headers['x-baoku-contact'] || url.searchParams.get('contact'))))
           return send(req, res, 200, { ok: true, order_id: o.order_id, status: o.status,
             status_label: LABELS[o.status] || o.status });
         const files = await listFiles(id);
@@ -3666,6 +3696,9 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
           while (tail <= 99 && usedPay.has(Math.round(amount * 100) + tail)) tail++;
           if (tail > 99) return send(req, res, 503, { ok: false, detail: '同金额尾数槽位已满(含10分钟冷却),请稍后再报价', retry_after: 600 });
           o.original_amount = amount; o.quote_amount = amount; o.tail = tail; o.pay_status='unpaid'; o.version=(o.version||1)+1;
+          o.auto_quote = false; // 人工报价覆盖自动报价, 同步阶段金额防定金/尾款残留旧值
+          if (stage === 'deposit') { o.deposit_amount = amount; o.balance_amount = null; }
+          else o.balance_amount = amount;
           o.pay_amount = Math.round((amount + tail / 100) * 100) / 100;
           o.pay_stage = stage;
           o.pay_expires_at = new Date(Date.now() + (Number(process.env.PAY_EXPIRE_MS)||600000)).toISOString();
@@ -3674,7 +3707,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
           delete o.key_hash; delete o.key_enc; o.key_used = false; delete o.key_stage; delete o.notify_id; delete o.slot_cooldown_until;
           event(o, 'quoted', '报价 ' + amount + '，应付 ' + o.pay_amount + (couponApplied ? '，积分券抵' + couponApplied.applied_yuan + '元(面额' + couponApplied.yuan + '元,上限' + couponApplied.cap_yuan + '元)' : ''));
           await saveOrder(o);
-          return send(req, res, 200, { ok: true, order: publicOrder(o, false), coupon: couponApplied, coupon: couponApplied,
+          return send(req, res, 200, { ok: true, order: publicOrder(o, false), coupon: couponApplied,
             pay_url_params: '?order=' + o.order_id + '&amount=' + o.pay_amount + '&tail=' + tail +
               (o.pay_sig ? '&sig=' + o.pay_sig : '') + '&exp=' + Date.parse(o.pay_expires_at) + '#paykey' });
         }));
@@ -3779,7 +3812,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
         const f = await getFile(decodeURIComponent(mFile[2]));
         if (!f || f.order_id !== id) return send(req, res, 404, { ok: false, detail: '文件不存在' });
         const admin = isAdmin(req);
-        if (!admin && !await canAccess(req, o, url.searchParams.get('contact')))
+        if (!admin && !await canAccess(req, o, (req.headers['x-baoku-contact'] || url.searchParams.get('contact'))))
           return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
         if (f.kind === 'delivery' && !admin && o.status !== 'unlocked' && o.status !== 'delivered')
           return send(req, res, 403, { ok: false, detail: '付清尾款并用密钥解锁后才能下载交付文件' });
@@ -3795,7 +3828,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
           const text = clean(input.text, 500);
           if (!rating || text.length < 4) return send(req, res, 422, { ok: false, detail: '评分和评价必填' });
           const rows = await listReviews(false);
-          if (rows.some(r => r.order_id === id)) return send(req, res, 409, { ok: false, detail: '这单评价过啦' });
+          if (rows.some(r => !r.type && r.order_id === id)) return send(req, res, 409, { ok: false, detail: '这单评价过啦' }); // 对账/投诉等同表行不算评价
           const r = { review_id: 'R' + Date.now().toString(36).toUpperCase() + (seq++), order_id: id,
             rating, text, service_type: o.service_type, approved: false, createdAt: now() };
           await saveReview(r);
