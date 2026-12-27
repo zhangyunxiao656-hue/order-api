@@ -993,6 +993,9 @@ const RESOURCE_SEED = [
   {resource_id:'seed-lib-circuit-analysis',title:'电路分析考点提纲',cat:'笔记',subject:'电路/电子',desc:'基尔霍夫/等效变换/正弦稳态/三相电路考点清单。',link:'/resources/circuit-analysis.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
   {resource_id:'seed-lib-college-physics',title:'大学物理考点提纲:力学与电磁学',cat:'笔记',subject:'大学物理',desc:'质点刚体/振动波动/静电场磁场考点与解题顺序。',link:'/resources/college-physics.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
   {resource_id:'seed-lib-gaoshu-lower',title:'高数期末考点提纲:下册',cat:'笔记',subject:'高数/数学',desc:'多元微积分/重积分/级数/曲线曲面积分考点与题型清单。',link:'/resources/gaoshu-lower.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-26T21:55:00.000Z'},
+  {resource_id:'seed-lib-spring-recruit-winter',title:'寒假春招与暑期实习准备表',cat:'指南',subject:'就业/春招',desc:'四阶段排期与寒假四件可验收产物。',link:'/resources/spring-recruit-winter.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-27T00:50:00.000Z'},
+  {resource_id:'seed-lib-cet-after-exam',title:'四六级考后规划与查分清单',cat:'指南',subject:'英语/四六级',desc:'查分节点、按估分分流、四转六与刷分决策。',link:'/resources/cet-after-exam.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-27T00:50:00.000Z'},
+  {resource_id:'seed-lib-kaoyan-fushi',title:'考研初试后复试准备清单',cat:'指南',subject:'考研/复试',desc:'估分分流、材料清单、自我介绍与调剂两手准备。',link:'/resources/kaoyan-fushi.md',cost:0,nickname:'宝库官方',school:'宝库',downloads:0,liked_by:[],seed:true,createdAt:'2026-12-27T00:50:00.000Z'},
 ];
 
 /* ---- 官方种子帖: 新论坛先有内容可看可回,全部标注宝库官方,不冒充学校与学生 ---- */
