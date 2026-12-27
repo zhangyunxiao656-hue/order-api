@@ -11,7 +11,7 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const port = process.env.PORT || 3000;
 const ALLOWED = (process.env.ALLOWED_ORIGIN ||
-  'https://zhangyunxiao656-hue.github.io,https://baoku.cc.cd,https://strong-halva-4a24c3.netlify.app,http://localhost:8000,http://127.0.0.1:8000')
+  'https://zhangyunxiao656-hue.github.io,https://baoku.cc.cd,https://strong-halva-4a24c3.netlify.app')
   .split(',').map(s => s.trim()).filter(Boolean);
 const SB_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SB_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
@@ -118,7 +118,7 @@ function send(req, res, status, body) {
   }
   hdrs['Content-Length'] = payload.length;
   res.writeHead(status, Object.assign(hdrs, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains', 'Referrer-Policy': 'no-referrer',
     'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
     'X-Permitted-Cross-Domain-Policies': 'none', 'Cross-Origin-Opener-Policy': 'same-origin' }));
