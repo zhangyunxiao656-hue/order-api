@@ -273,13 +273,61 @@ async function getUser(email) {
   const r = rows[0];
   return r ? { email: r.email, salt: r.salt, hash: r.password_hash, phone: r.phone || '' } : null;
 }
-async function createUser(email, salt, hash, phone) {
-  if (!USE_SB) { if (mem.users.has(email)) return false; mem.users.set(email, { email, salt, hash, phone }); return true; }
-  const r = await sb('shop_users', { method: 'POST', headers: { Prefer: 'return=minimal' },
-    body: JSON.stringify({ email, salt, password_hash: hash, phone: phone || null }) });
+async function createUser(email, salt, hash, phone, ip) {
+  if (!USE_SB) { if (mem.users.has(email)) return false;
+    mem.users.set(email, { email, salt, hash, phone, register_ip: ip || null, last_login_ip: ip || null,
+      created_at: now(), last_login_at: now() }); return true; }
+  const base = { email, salt, password_hash: hash, phone: phone || null };
+  let r = await sb('shop_users', { method: 'POST', headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({ ...base, register_ip: ip || null, last_login_ip: ip || null,
+      last_login_at: new Date().toISOString() }) });
+  if (r.status === 400) // IP columns not migrated yet: register must not break, auth_ip record still stores IP
+    r = await sb('shop_users', { method: 'POST', headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify(base) });
   if (r.status === 409) return false;
   if (r.status !== 201) throw new Error('create user ' + r.status);
   return true;
+}
+async function recordAuthIp(email, ip, kind) {
+  // Every register/login appends one event: same user on dynamic IPs keeps full history.
+  const at = now();
+  try {
+    await saveReview({ review_id: 'authip-' + sha(email + '|' + kind + '|' + at + '|' + crypto.randomBytes(6).toString('hex')).slice(0, 32),
+      order_id: 'authip-' + sha(email).slice(0, 16), approved: false, type: 'auth_ip',
+      email, ip: ip || null, kind, createdAt: at });
+  } catch (e) { console.error('recordAuthIp', e.message); }
+  if (!USE_SB) { const u = mem.users.get(email);
+    if (u) { if (kind === 'register' && !u.register_ip) u.register_ip = ip || null;
+      u.last_login_ip = ip || null; u.last_login_at = at; } return; }
+  const patch = { last_login_ip: ip || null, last_login_at: new Date().toISOString() };
+  if (kind === 'register') patch.register_ip = ip || null;
+  await sb('shop_users?email=eq.' + encodeURIComponent(email), { method: 'PATCH',
+    headers: { Prefer: 'return=minimal' }, body: JSON.stringify(patch) }).catch(() => {});
+}
+async function adminUsers() {
+  let users = [];
+  if (USE_SB) {
+    users = await sbSelect('shop_users',
+      'select=email,phone,created_at,last_login_at,register_ip,last_login_ip&order=created_at.desc&limit=5000')
+      .catch(() => null);
+    if (!users) users = await sbSelect('shop_users',
+      'select=email,phone,created_at,last_login_at&order=created_at.desc&limit=5000').catch(() => []);
+  } else users = [...mem.users.values()].map(u => ({ email: u.email, phone: u.phone || null,
+    created_at: u.created_at || null, last_login_at: u.last_login_at || null,
+    register_ip: u.register_ip || null, last_login_ip: u.last_login_ip || null }));
+  const events = (await listReviews(false).catch(() => []))
+    .filter(r => r.type === 'auth_ip')
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  const byEmail = {};
+  events.forEach(e => { (byEmail[e.email] = byEmail[e.email] || []).push(
+    { ip: e.ip || null, kind: e.kind || 'login', at: e.createdAt }); });
+  return users.map(u => { const hist = byEmail[u.email] || [];
+    const reg = hist.filter(h => h.kind === 'register').slice(-1)[0];
+    return { email: u.email, phone: u.phone || null, created_at: u.created_at || null,
+      last_login_at: u.last_login_at || (hist[0] && hist[0].at) || null,
+      register_ip: u.register_ip || (reg && reg.ip) || null,
+      last_login_ip: u.last_login_ip || (hist[0] && hist[0].ip) || null,
+      ip_history: hist, ip_count: new Set(hist.map(h => h.ip).filter(Boolean)).size }; });
 }
 async function updateUser(email, patch) {
   if (!USE_SB) { Object.assign(mem.users.get(email) || {}, patch); return; }
@@ -1866,7 +1914,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['p0-trust-v1','auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','auto-quote-v2-instant-pay','perf-gzip-cache-v1','body-413-v1','forum-friends-v1','forum-profile-v1','forum-feed-v1','forum-follow-v1'], time: now() });
+        features: ['p0-trust-v1','auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','auto-quote-v2-instant-pay','perf-gzip-cache-v1','body-413-v1','forum-friends-v1','forum-profile-v1','forum-feed-v1','forum-follow-v1','auth-ip-history-v1'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -1879,6 +1927,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && path === '/api/admin/audit-log') {
       if (!isAdmin(req)) return denyAdmin(req, res);
       return send(req, res, 200, { ok: true, events: adminAudit.slice(0, 100) });
+    }
+    if (req.method === 'GET' && path === '/api/admin/users') {
+      if (!isAdmin(req)) return denyAdmin(req, res);
+      const users = await adminUsers();
+      return send(req, res, 200, { ok: true, count: users.length, users });
     }
     if (req.method === 'GET' && path === '/api/admin/search') {
       if (!isAdmin(req)) return denyAdmin(req, res);
@@ -2048,7 +2101,7 @@ const server = http.createServer(async (req, res) => {
             if ((REQUIRE_EMAIL_CODE || mailConfigured() || input.code) && !await verifyCode(email, 'register', input.code))
               return send(req, res, 401, { ok: false, detail: '邮箱验证码不对或已过期，请重新发送' });
             const salt = crypto.randomBytes(16).toString('hex');
-            if (!await createUser(email, salt, await hashPassAsync(pass, salt), phone))
+            if (!await createUser(email, salt, await hashPassAsync(pass, salt), phone, clientIp(req)))
               return send(req, res, 409, { ok: false, detail: '这个邮箱注册过啦，直接登录吧' });
           } else {
             const lf = (loginFails.get(email) || []).filter(x => Date.now() - x < 600000);
@@ -2062,6 +2115,7 @@ const server = http.createServer(async (req, res) => {
           }
           const token = crypto.randomBytes(32).toString('hex');
           await createSession(token, email);
+          await recordAuthIp(email, clientIp(req), path.endsWith('register') ? 'register' : 'login');
           const u = await getUser(email);
           return send(req, res, 200, { ok: true, token, user: publicUser(email, (u && u.phone) || phone) });
         } catch (e) { console.error('auth', e.message);
@@ -3487,7 +3541,7 @@ const server = http.createServer(async (req, res) => {
       const rate = (a, b) => b ? Math.round(a / b * 1000) / 10 : null;
       return send(req, res, 200, { ok: true,
         note: '口径:真实到账=paid_amount合计,报价=quote_amount合计,分开不混;流量为聚合计数(重启清零,前端埋点后累积);注册趋势依赖shop_users.created_at',
-        registered_users: regUsers,
+        registered_users: regUsers, recent_users: await adminUsers().then(u => u.slice(0, 50)).catch(() => []),
         registered_today: (regTrend && regTrend[dayKey(0)]) || 0,
         trend7: trend(7), trend30: trend(30),
         verified: approved.length,
