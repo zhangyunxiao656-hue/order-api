@@ -1,0 +1,42 @@
+# Render 备用后端 Blueprint（宝库 order-api）
+# 用法：Render Dashboard > New > Blueprint > 连 zhangyunxiao656-hue/order-api
+# sync:false 的变量在控制台逐个填，值与 Railway 主后端逐字一致，不进仓库。
+services:
+  - type: web
+    name: baoku-order-api
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: ALLOWED_ORIGIN
+        value: "https://baoku.cc.cd,https://www.baoku.cc.cd,https://baoku-mirror.surge.sh,https://zhangyunxiao656-hue.github.io,https://strong-halva-4a24c3.netlify.app"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: ADMIN_EMAILS
+        sync: false
+      - key: PAY_SIGN_SECRET
+        sync: false
+      - key: PAY_NOTIFY_SECRET
+        sync: false
+      - key: NOTIFY_SECRET
+        sync: false
+      - key: PAY_EXPIRE_MS
+        value: "600000"
+      - key: APPWRITE_ENDPOINT
+        sync: false
+      - key: APPWRITE_PROJECT_ID
+        sync: false
+      - key: APPWRITE_ORIGIN
+        value: "https://baoku.cc.cd"
+      - key: MAIL_PROVIDER
+        sync: false
+      - key: REQUIRE_EMAIL_CODE
+        value: "1"
