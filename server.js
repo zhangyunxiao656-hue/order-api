@@ -10,9 +10,8 @@ const tls = require('tls');
 const crypto = require('crypto');
 const zlib = require('zlib');
 const port = process.env.PORT || 3000;
-const ALLOWED = (process.env.ALLOWED_ORIGIN ||
-  'https://zhangyunxiao656-hue.github.io,https://baoku.cc.cd,https://strong-halva-4a24c3.netlify.app')
-  .split(',').map(s => s.trim()).filter(Boolean);
+const ALLOWED_DEFAULTS = ['https://zhangyunxiao656-hue.github.io','https://baoku.cc.cd','https://www.baoku.cc.cd','https://cn.baoku.cc.cd','https://strong-halva-4a24c3.netlify.app','https://dynamic-lamington-39d5b8.netlify.app','https://baoku-mirror.eurobase.dev'];
+const ALLOWED = Array.from(new Set([...(process.env.ALLOWED_ORIGIN || '').split(',').map(s => s.trim()).filter(Boolean), ...ALLOWED_DEFAULTS]));
 const SB_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SB_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const USE_SB = Boolean(SB_URL && SB_KEY);
