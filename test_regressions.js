@@ -4,7 +4,7 @@
    allocation, concurrent notify/order dedup. Memory mode, no mail, no money. */
 const { spawn } = require('child_process');
 const PORT = 18788, BASE = 'http://127.0.0.1:' + PORT;
-const env = { PATH: process.env.PATH, HOME: process.env.HOME, PORT: String(PORT),
+const env = { PATH: process.env.PATH, HOME: process.env.HOME, PORT: String(PORT), FREE_WEEK_END:'2020-01-01T00:00:00+08:00',
   ADMIN_TOKEN: 'test-admin', PAY_SIGN_SECRET: 'test-sign', PAY_NOTIFY_SECRET: 'test-notify' };
 const srv = spawn('node', ['server.js'], { cwd: __dirname, env, stdio: ['ignore', 'pipe', 'pipe'] });
 let out = ''; srv.stdout.on('data', d => out += d); srv.stderr.on('data', d => out += d);
@@ -87,7 +87,7 @@ async function mkOrder(clientKey, contact) {
     /* quote guards + tail allocation */
     const o5 = await mkOrder('reg-ck5');
     const paidEarly = await req('POST', '/api/orders/' + o5.j.order_id + '/paid', { amount: 1 }, A);
-    ok('paid before quote refused', paidEarly.status === 409);
+    ok('paid wrong amount refused (auto-quoted)', paidEarly.status === 422);
     q = await req('POST', '/api/orders/' + o5.j.order_id + '/quote', { amount: 10, stage: 'bogus' }, A);
     ok('bogus stage refused', q.status === 422);
     q = await req('POST', '/api/orders/' + o5.j.order_id + '/quote', { amount: 10.005, stage: 'deposit' }, A);

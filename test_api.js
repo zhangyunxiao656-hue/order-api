@@ -2,7 +2,7 @@
 /* 端到端自测：内存模式起服务，跑 注册→下单去重→报价尾数→少一分拒发→到账发密钥→解锁 */
 const { spawn } = require('child_process');
 const port = 3199, base = 'http://127.0.0.1:' + port;
-const env = Object.assign({}, process.env, { PORT: String(port), ADMIN_TOKEN: 'test-admin',
+const env = Object.assign({}, process.env, { PORT: String(port), FREE_WEEK_END:'2020-01-01T00:00:00+08:00', ADMIN_TOKEN: 'test-admin',
   PAY_SIGN_SECRET: 'test-sign', ALLOWED_ORIGIN: 'http://127.0.0.1:8000' });
 delete env.SUPABASE_URL; delete env.SUPABASE_SERVICE_ROLE_KEY;
 const srv = spawn('node', [__dirname + '/server.js'], { env, stdio: 'pipe' });

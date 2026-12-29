@@ -699,7 +699,13 @@ async function listReviews(approvedOnly) {
      跨实例最迟 8s 可见。approvedOnly 从同一缓存过滤, 不再单独查库。 */
   if (!reviewsCache.rows || Date.now() - reviewsCache.at >= 8000) {
     if (!reviewsInflight) reviewsInflight = (async () => {
-      const rows = await sbSelect('shop_reviews', 'select=data&limit=1000');
+      const rows = [];
+      for (let off = 0; off < 10000; off += 1000) {
+        const pageRows = await sbSelect('shop_reviews',
+          'select=data&order=created_at.asc&limit=1000&offset=' + off);
+        rows.push(...pageRows);
+        if (pageRows.length < 1000) break;
+      }
       reviewsCache = { at: Date.now(), rows: rows.map(r => r.data) };
       return reviewsCache.rows;
     })().finally(() => { reviewsInflight = null; });
@@ -712,12 +718,16 @@ function publicOrder(o, full) {
     subject: o.subject, service_type: o.service_type, tier: o.tier, delivery_format: o.delivery_format,
     deadline: o.deadline, createdAt: o.createdAt, updatedAt: o.updatedAt,
     quote_amount: o.quote_amount ?? null, pay_amount: o.pay_amount ?? null, tail: o.tail ?? null, free_week: Boolean(o.free_week),
+    due_amount: (isFreeOrder(o) || (freeWeekActive() && ['quoted','pending_clarify'].includes(o.status))) ? 0
+      : (o.status === 'quoted' ? (o.pay_amount ?? null) : 0),
+    payable_amount: (isFreeOrder(o) || (freeWeekActive() && ['quoted','pending_clarify'].includes(o.status))) ? 0
+      : (o.status === 'quoted' ? (o.pay_amount ?? null) : 0),
     pay_stage: o.pay_stage || null, pay_expires_at: o.pay_expires_at || null, pay_sig: o.pay_sig || null,
     pay_status: o.pay_status || (o.status==='quoted'?'unpaid':null), pay_status_label: PAY_LABELS[o.pay_status] || null,
     original_amount: o.original_amount || o.quote_amount || null, deposit_amount: o.deposit_amount || null, balance_amount: o.balance_amount || null, auto_quote: Boolean(o.auto_quote), paid_amount: o.paid_amount || null, version: o.version || 1,
     events: o.events || [] };
   if (full) { out.requirements = o.requirements; out.contact = o.contact; out.user_email = o.user_email;
-    out.notes = o.notes; out.school = o.school; out.paid_channel = o.paid_channel || null; }
+    out.notes = o.notes; out.school = o.school; out.paid_channel = o.paid_channel || null; out.client_ip = o.client_ip || null; }
   return out;
 }
 function event(o, type, note) { (o.events = o.events || []).push({ type, note: clean(note, 300), at: now() }); }
@@ -755,7 +765,7 @@ async function issueKey(o,amount,channel,notifyId){
   return key;}
 const webhookQueue=[];
 async function reconQueue(kind,detail){ const r={review_id:'RECON-'+Date.now().toString(36).toUpperCase()+crypto.randomBytes(3).toString('hex').toUpperCase(),type:'pay_recon',kind,status:'pending',detail,createdAt:now(),approved:false,order_id:detail&&detail.order_id||null}; try{await saveReview(r);}catch(e){} return r; }
-async function closeExpiredOrders(all){ const t=Date.now(); let n=0; for(const o of all){ if(o.status==='quoted'&&o.pay_expires_at&&Date.parse(o.pay_expires_at)<=t){ o.status='pay_expired'; o.pay_status='expired_closed'; o.slot_cooldown_until=new Date(t+SLOT_COOLDOWN_MS).toISOString(); o.version=(o.version||1)+1; event(o,'pay_expired','付款超时自动关单,尾数进入10分钟冷却,迟付进人工对账'); await saveOrder(o); n++; } } return n; }
+async function closeExpiredOrders(all){ const t=Date.now(); let n=0; for(const o of all){ if(o.status==='quoted'&&o.pay_expires_at&&Date.parse(o.pay_expires_at)<=t){ o.status='pay_expired'; o.pay_status='expired_closed'; o.slot_cooldown_until=new Date(t+SLOT_COOLDOWN_MS).toISOString(); o.version=(o.version||1)+1; event(o,'pay_expired','付款超时自动关单,尾数进入10分钟冷却,7天内唯一精确迟付自动认单发密钥'); await saveOrder(o); n++; } } return n; }
 function slotReserved(x,t){ if(!x.pay_amount) return false; if(x.status==='quoted'&&(!x.pay_expires_at||Date.parse(x.pay_expires_at)>t)) return true; return Boolean(x.slot_cooldown_until&&Date.parse(x.slot_cooldown_until)>t); }
 
 /* free-week-all-v1: ZYX 2026-12-29 商城全部免费一星期至 2027-01-05T08:32:53+08:00 */
@@ -782,7 +792,8 @@ function serviceBasePrice(o){
   return 25; /* 未知服务也立即出码待付款, 按最低档定金, 后续人工核对多退少补, 绝不卡待问清 */
 }
 async function autoQuoteOrder(o, allHint){
-  if(!o || o.status!=='pending_clarify') return false;
+  if(!o || !['pending_clarify','quoted'].includes(o.status)) return false;
+  if (o.status === 'quoted' && !freeWeekActive()) return false;
   const base = serviceBasePrice(o);
   if(!base) return false;
   if (freeWeekActive()) {
@@ -935,6 +946,57 @@ function forumLevel(rows, authorId) {
 function lbDay(t){ const d=Date.parse(t||''); return isNaN(d)?'':new Date(d+8*3600000).toISOString().slice(0,10); }
 function lbDailyCounted(items, perDay){ const by={}; for(const r of items){ const d=lbDay(r.createdAt)||'x'; by[d]=(by[d]||0)+1; }
   return Object.values(by).reduce((n,c)=>n+Math.min(c,perDay),0); }
+async function registeredUserCount() {
+  let n = 0;
+  try { n = Math.max(n, (await adminUsers()).length); } catch (e) {}
+  try {
+    const emails = new Set();
+    (await listReviews(false)).forEach(r => { if (r.type === 'auth_ip' && r.email) emails.add(r.email); });
+    n = Math.max(n, emails.size);
+  } catch (e) {}
+  try {
+    const emails = new Set();
+    (await listOrders()).forEach(o => { if (o.user_email) emails.add(o.user_email); });
+    n = Math.max(n, emails.size);
+  } catch (e) {}
+  return n;
+}
+const visitIpCache = new Map(); // day|ip -> row (persist throttled, first hit always persisted)
+async function recordVisitIp(req, page, from) {
+  const ip = clientIp(req), day = now().slice(0, 10), key = day + '|' + ip;
+  let row = visitIpCache.get(key);
+  if (!row) {
+    const rid = 'visitip-' + sha(key).slice(0, 32);
+    if (!USE_SB) row = mem.reviews.find(r => r.review_id === rid) || null;
+    else {
+      try {
+        const found = await sbSelect('shop_reviews', 'review_id=eq.' + rid + '&select=data&limit=1');
+        row = found[0] && found[0].data || null;
+      } catch (e) { row = null; }
+    }
+    if (!row) row = { review_id: rid, order_id: rid, approved: false, type: 'visit_ip',
+      ip, day, pages: {}, froms: {}, count: 0, first_at: now(), createdAt: now() };
+    visitIpCache.set(key, row);
+    if (visitIpCache.size > 20000) visitIpCache.delete(visitIpCache.keys().next().value);
+  }
+  const newPage = !row.pages[page];
+  row.pages[page] = (row.pages[page] || 0) + 1;
+  row.froms[from] = (row.froms[from] || 0) + 1;
+  row.count = (row.count || 0) + 1;
+  row.last_at = now(); row.last_page = page;
+  row.ua = clean(req.headers['user-agent'], 200) || row.ua || null;
+  row.referer = clean(req.headers.referer || req.headers.referrer, 200) || row.referer || null;
+  if (req.headers.authorization) {
+    try { const email = await authUser(req); if (email) row.email = email; } catch (e) {}
+  }
+  const t = Date.now();
+  if (newPage || !row._persisted_at || t - row._persisted_at >= 60000) {
+    row._persisted_at = t;
+    const { _persisted_at, ...persisted } = row;
+    try { await saveReview(persisted); } catch (e) { console.error('recordVisitIp', e.message); }
+  }
+  return row;
+}
 function leaderboardData(rows, meId){
   const postAuthor={}; rows.forEach(p=>{ if(p.type==='forum_post') postAuthor[p.post_id]=p.author_id; });
   const users=rows.filter(r=>r.type==='forum_verify'&&r.status==='approved'
@@ -2056,7 +2118,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['p0-trust-v1','auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','auto-quote-v2-instant-pay','perf-gzip-cache-v1','body-413-v1','forum-friends-v1','forum-profile-v1','forum-feed-v1','forum-follow-v1','auth-ip-history-v1','free-week-all-v1'], time: now() });
+        features: ['p0-trust-v1','auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','auto-quote-v2-instant-pay','perf-gzip-cache-v1','body-413-v1','forum-friends-v1','forum-profile-v1','forum-feed-v1','forum-follow-v1','auth-ip-history-v1','free-week-all-v1','fixb-20261229-v1','late-pay-auto-match-v1','visit-ip-v1','leaderboards-total-registered-v1'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -2114,7 +2176,8 @@ const server = http.createServer(async (req, res) => {
         const pkg = clean(input.package, 100);
         const baseEv = { channel, package: pkg, title: clean(input.title,200), text: clean(input.text,500),
           notification_id: clean(input.notification_id || input.dedupe_key,200) || null, posted_at: clean(input.posted_at,50) || null };
-        if (channel === 'alipay' && pkg && pkg !== 'com.eg.android.AlipayGphone') {
+        if ((channel === 'alipay' && pkg && pkg !== 'com.eg.android.AlipayGphone') ||
+            (channel === 'wechat' && pkg && pkg !== 'com.tencent.mm')) {
           recordPayEvent(Object.assign({}, baseEv, {result:'package_mismatch',status:422,matched:false,amount:parseAmount(input)}));
           return send(req, res, 422, { ok: false, matched: false, detail: 'package mismatch' }); }
         const amount = parseAmount(input);
@@ -2130,12 +2193,35 @@ const server = http.createServer(async (req, res) => {
         const cands = all.filter(o => o.status === 'quoted' && o.pay_amount &&
           Math.abs(o.pay_amount - amount) < 0.001 &&
           (!o.pay_expires_at || new Date(o.pay_expires_at).getTime() > t));
-        if (!cands.length) { const late=all.find(o=>o.status==='pay_expired'&&o.pay_amount&&Math.abs(o.pay_amount-amount)<0.001);
-          const kind=late?'late_paid':'paid_unmatched'; if(late){late.pay_status='late_paid';await saveOrder(late);}
-          await reconQueue(kind,{amount,channel,notification_id:notifyId,order_id:late?late.order_id:null,posted_at:baseEv.posted_at});
-          recordPayEvent(Object.assign({}, baseEv, {result:kind,status:202,matched:false,amount,order_id:late?late.order_id:null}));
-          return send(req, res, 202, { ok: true, matched: false, amount, recon:kind,
-          detail: late?'迟付已进人工对账队列,不自动发密钥':'no quoted order with exact amount,已进对账队列' }); }
+        if (!cands.length) {
+          const lateCands = all.filter(o => o.status === 'pay_expired' && o.pay_amount &&
+            Math.abs(o.pay_amount - amount) < 0.001 && !o.key_hash &&
+            o.pay_status !== 'refunded' &&
+            (!o.pay_expires_at || t - Date.parse(o.pay_expires_at) <= 7 * 864e5));
+          if (lateCands.length === 1) {
+            const late = lateCands[0];
+            late.late_paid = true; late.late_paid_at = now();
+            event(late, 'late_paid_matched', channel + ' 迟付精确到账 ' + amount + ',自动认单发密钥');
+            await issueKey(late, amount, channel, notifyId);
+            recordPayEvent(Object.assign({}, baseEv, { result: 'late_matched', status: 200,
+              matched: true, amount, order_id: late.order_id, key_issued: true, late_paid: true }));
+            return send(req, res, 200, { ok: true, matched: true, late_paid: true,
+              order_id: late.order_id, status: late.status, key_issued: true });
+          }
+          if (lateCands.length > 1) {
+            await reconQueue('ambiguous_late', { amount, channel, notification_id: notifyId,
+              candidates: lateCands.map(o => o.order_id), posted_at: baseEv.posted_at });
+            recordPayEvent(Object.assign({}, baseEv, { result: 'ambiguous_late', status: 409,
+              matched: false, amount, candidates: lateCands.map(o => o.order_id) }));
+            return send(req, res, 409, { ok: false, matched: false, amount, recon: 'ambiguous_late',
+              detail: '多笔迟付同金额,已进人工对账', candidates: lateCands.map(o => o.order_id) });
+          }
+          await reconQueue('paid_unmatched', { amount, channel, notification_id: notifyId,
+            order_id: null, posted_at: baseEv.posted_at });
+          recordPayEvent(Object.assign({}, baseEv, { result: 'paid_unmatched', status: 202,
+            matched: false, amount, order_id: null }));
+          return send(req, res, 202, { ok: true, matched: false, amount, recon: 'paid_unmatched',
+            detail: 'no quoted/late order with exact amount,已进对账队列' }); }
         if (cands.length > 1) { await reconQueue('ambiguous',{amount,channel,notification_id:notifyId,candidates:cands.map(o=>o.order_id)});
           recordPayEvent(Object.assign({}, baseEv, {result:'ambiguous',status:409,matched:false,amount,candidates:cands.map(o=>o.order_id)}));
           return send(req, res, 409, { ok: false, matched: false, amount,
@@ -2359,7 +2445,7 @@ const server = http.createServer(async (req, res) => {
           school: clean(input.school, 200), requirements, contact, user_email: userEmail,
           deadline: clean(input.deadline, 50) || null, notes: clean(input.notes, 2000),
           invite_code: clean(input.invite_code, 20).toUpperCase() || null,
-          client_key: clientKey || null, payload_hash: sha([subject,contact,requirements,clean(input.service_type,100),clean(input.tier,100)].join('|')), site_id:'baoku', pay_account_id:null, version:1, pay_status:null, status: 'pending_clarify', createdAt: now(), events: [] };
+          client_key: clientKey || null, payload_hash: sha([subject,contact,requirements,clean(input.service_type,100),clean(input.tier,100)].join('|')), site_id:'baoku', pay_account_id:null, version:1, pay_status:null, status: 'pending_clarify', client_ip: clientIp(req), createdAt: now(), events: [] };
         event(o, 'created', '已提交');
         await saveOrder(o);
         await autoQuoteOrder(o, allHint);
@@ -2371,6 +2457,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && path === '/api/orders') {
       if (!isAdmin(req)) return denyAdmin(req, res);
       const orders = await listOrders();
+      if (freeWeekActive()) for (const o of orders) await autoQuoteOrder(o, orders);
       return send(req, res, 200, { ok: true, orders: orders.map(o => publicOrder(o, true)) });
     }
     if (req.method === 'GET' && path === '/api/admin/export.csv') {
@@ -3383,17 +3470,32 @@ const server = http.createServer(async (req, res) => {
       const me = await forumIdentity(req, {});
       const lb = leaderboardData(rows, me && me.status === 'approved' ? me.verify_id : null);
       let registered_users = null;
-      try { registered_users = (await adminUsers()).length; } catch (e) {}
-      return send(req, res, 200, Object.assign({ ok: true, registered_users,
-        ranked_users: lb.total_users }, lb));
+      try { registered_users = await registeredUserCount(); } catch (e) {}
+      return send(req, res, 200, Object.assign({}, lb, { ok: true, registered_users,
+        ranked_users: lb.total_users,
+        total_users: Math.max(registered_users || 0, lb.total_users) }));
     }
     if (req.method === 'GET' && path === '/api/forum/activity') {
       const rows = await forumAllRows();
       const users = rows.filter(r => r.type === 'forum_verify' && r.status === 'approved');
-      return send(req, res, 200, { ok: true, name: '商城全部免费一星期 · 不用认证不用付款',
+      const free = freeWeekActive();
+      let registered_users = null;
+      try { registered_users = await registeredUserCount(); } catch (e) {}
+      if (free) return send(req, res, 200, { ok: true, free_week: true,
+        free_week_end: new Date(FREE_WEEK_END).toISOString(), payable_yuan: 0, due_amount: 0,
+        name: '商城全部免费一星期 · 不用认证不用付款',
+        trial_days: TRIAL_DAYS, coupon_yuan: 0, invite_extend_days: TRIAL_DAYS,
+        registered_users, verified_users: users.length,
+        trial_active_users: Math.max(registered_users || 0, users.length),
+        active_users: Math.max(registered_users || 0, users.length),
+        rule: '全部免费一星期至2027-01-05:全部服务和资料库全免费,应付0,不用认证不用付款;邀请好友双方得积分,同校更多' });
+      return send(req, res, 200, { ok: true, free_week: false, payable_yuan: null,
+        name: '新用户认证免费体验',
         trial_days: TRIAL_DAYS, coupon_yuan: TRIAL_COUPON_YUAN, invite_extend_days: TRIAL_DAYS,
+        registered_users, verified_users: users.length,
         trial_active_users: users.filter(u => trialActive(u)).length,
-        rule: '全部免费一星期至2027-01-05:全部服务和资料库全免费,不用认证不用付款;邀请好友双方得积分,同校更多' });
+        active_users: users.filter(u => trialActive(u)).length,
+        rule: '新用户完成学校认证后免费体验' + TRIAL_DAYS + '天;邀请好友双方延长免费期并得积分,同校更多' });
     }
     if (req.method === 'GET' && path === '/api/forum/trial') {
       const idn = await requireVerified(req, res, {}); if (!idn) return;
@@ -3643,8 +3745,20 @@ const server = http.createServer(async (req, res) => {
         cur.froms[from] = (cur.froms[from] || 0) + 1;
         cur.total++;
         trafficAgg.set(day, cur);
-        return send(req, res, 200, { ok: true });
+        await recordVisitIp(req, page, from);
+        return send(req, res, 200, { ok: true, ip_recorded: true });
       });
+    }
+    if (req.method === 'GET' && path === '/api/admin/visitors') {
+      if (!isAdmin(req)) return denyAdmin(req, res);
+      const rows = (await listReviews(false).catch(() => []))
+        .filter(r => r.type === 'visit_ip')
+        .sort((a, b) => String(b.last_at || b.createdAt).localeCompare(String(a.last_at || a.createdAt)));
+      return send(req, res, 200, { ok: true, count: rows.length,
+        unique_ips: new Set(rows.map(r => r.ip)).size,
+        visitors: rows.slice(0, 500).map(r => ({ ip: r.ip, day: r.day, count: r.count,
+          pages: r.pages, froms: r.froms, email: r.email || null, ua: r.ua || null,
+          referer: r.referer || null, first_at: r.first_at, last_at: r.last_at })) });
     }
     if (req.method === 'GET' && path === '/api/admin/dashboard') {
       if (!isAdmin(req)) return denyAdmin(req, res);
@@ -3661,6 +3775,10 @@ const server = http.createServer(async (req, res) => {
           regTrend = {}; u.forEach(x => { const d = String(x.created_at || '').slice(0, 10);
             if (d) regTrend[d] = (regTrend[d] || 0) + 1; }); }
       } else { regUsers = mem.users.size; regTrend = {}; }
+      if (!regUsers) { const floor = await registeredUserCount().catch(() => 0);
+        if (floor) regUsers = floor; }
+      const visitRows = (await listReviews(false).catch(() => []))
+        .filter(r => r.type === 'visit_ip');
       const dayKey = d => new Date(Date.now() - d * 864e5).toISOString().slice(0, 10);
       const trend = n => Array.from({ length: n }, (_, i) => {
         const d = dayKey(n - 1 - i);
@@ -3703,7 +3821,10 @@ const server = http.createServer(async (req, res) => {
         verify_rate_pct: regUsers ? rate(approved.length, regUsers) : null,
         identity_dist: by(approved, u => identityOf(u)),
         school_dist: by(approved.filter(u => u.school), u => u.school),
-        traffic: { total: trafficTotal, days: trafficDays },
+        traffic: { total: trafficTotal, days: trafficDays,
+          unique_ips: new Set(visitRows.map(r => r.ip)).size,
+          visitors_today: visitRows.filter(r => r.day === dayKey(0)).length,
+          visit_records: visitRows.length }, 
         forum: { posts: rows.filter(r => r.type === 'forum_post' && r.approved).length,
           replies: rows.filter(r => r.type === 'forum_reply').length,
           checkins: approved.reduce((n, u) => n + (u.checkins || []).length, 0),
@@ -4209,8 +4330,8 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
         return denyAdmin(req, res);
       const o = await getOrder(id);
       if (!o) return send(req, res, 404, { ok: false, detail: '订单不存在' });
-      await closeExpiredOrders([o]);
-      if (req.method === 'GET' && !action && o.status === 'pending_clarify')
+      if (!(freeWeekActive() && o.status === 'quoted')) await closeExpiredOrders([o]);
+      if (req.method === 'GET' && !action && ['pending_clarify','quoted'].includes(o.status))
         await withPayLock(async () => { await refreshOrder(o, id); await autoQuoteOrder(o); });
       if (req.method === 'GET' && !action) {
         if (!await canAccess(req, o, (req.headers['x-baoku-contact'] || url.searchParams.get('contact'))))
@@ -4227,6 +4348,12 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
         return readBody(req, res, 65536, input => withPayLock(async () => {
           if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
           await refreshOrder(o, id);
+          if (freeWeekActive() && !['cancelled','refunded','unlocked','delivered'].includes(o.status)) {
+            if (['pending_clarify','quoted'].includes(o.status)) await autoQuoteOrder(o);
+            else { o.balance_amount = 0; o.free_week = true; await saveOrder(o); }
+            return send(req, res, 200, { ok: true, free_week: true, due_amount: 0,
+              detail: '全部免费一星期:应付0,不用付款', order: publicOrder(o, true) });
+          }
           let amount = Math.round(Number(input.amount) * 100) / 100;
           if (!(amount > 0 && amount <= 100000) ||
               Math.abs(Number(input.amount) * 100 - Math.round(Number(input.amount) * 100)) >= 0.001)
@@ -4285,8 +4412,10 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
           if (!input || typeof input !== 'object') return send(req, res, 400, { ok: false, detail: 'invalid json' });
           await refreshOrder(o, id);
           const amount = Number(input.amount);
-          if (o.status !== 'quoted')
+          if (o.status !== 'quoted' && o.status !== 'pay_expired')
             return send(req, res, 409, { ok: false, detail: '这单不在待付款状态：' + o.status });
+          if (o.status === 'pay_expired') { o.late_paid = true; o.late_paid_at = now();
+            event(o, 'late_paid_manual', '管理员迟付认单'); }
           if (!o.pay_amount || Math.abs(amount - o.pay_amount) >= 0.001) { o.pay_status='amount_mismatch';
             await reconQueue('amount_mismatch',{order_id:id,amount,expected:o.pay_amount}); await saveOrder(o);
             return send(req, res, 422, { ok: false, detail: '到账金额与应付分毫不差才发密钥，应付 ' + o.pay_amount + ',已进对账队列' }); }

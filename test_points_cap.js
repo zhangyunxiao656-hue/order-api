@@ -13,7 +13,7 @@ async function call(m, p, b, h) {
 const tok = t => ({ 'X-Forum-Token': t });
 const admin = { 'X-Admin-Token': 'test-admin' };
 (async () => {
-  const env = Object.assign({}, process.env, { PORT: String(port), ADMIN_TOKEN: 'test-admin', FORUM_TEST_CODE: '123456' });
+  const env = Object.assign({}, process.env, { PORT: String(port), FREE_WEEK_END:'2020-01-01T00:00:00+08:00', ADMIN_TOKEN: 'test-admin', FORUM_TEST_CODE: '123456' });
   delete env.SUPABASE_URL; delete env.SUPABASE_SERVICE_ROLE_KEY;
   const srv = spawn('node', ['server.js'], { cwd: __dirname, env });
   try {

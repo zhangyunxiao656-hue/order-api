@@ -28,7 +28,7 @@ async function call(method, path, body, headers) {
 (async () => {
   await new Promise(r => smtp.listen(0, '127.0.0.1', r));
   const srv = spawn('node', ['server.js'], { cwd: __dirname, env: Object.assign({}, process.env,
-    { PORT: String(port), SUPABASE_URL: '', SUPABASE_SERVICE_ROLE_KEY: '',
+    { PORT: String(port), FREE_WEEK_END:'2020-01-01T00:00:00+08:00', SUPABASE_URL: '', SUPABASE_SERVICE_ROLE_KEY: '',
       SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtp.address().port), SMTP_USER: 'u', SMTP_PASS: 'p', SMTP_SECURE: '0',
       ADMIN_TOKEN: 'test-admin', ADMIN_EMAILS: 'boss@baoku.test',
       MAIL_PROVIDER: '', APPWRITE_ENDPOINT: '', APPWRITE_PROJECT_ID: '', MAILJET_API_KEY: '', MAILJET_SECRET_KEY: '' }) });

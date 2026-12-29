@@ -1,7 +1,7 @@
 'use strict';
 const {spawn}=require('child_process');
 const PORT=18787, BASE='http://127.0.0.1:'+PORT;
-const env={...process.env,PORT:String(PORT),ADMIN_TOKEN:'test-admin',PAY_SIGN_SECRET:'test-sign',PAY_NOTIFY_SECRET:'test-notify-secret'};
+const env={...process.env,PORT:String(PORT), FREE_WEEK_END:'2020-01-01T00:00:00+08:00',ADMIN_TOKEN:'test-admin',PAY_SIGN_SECRET:'test-sign',PAY_NOTIFY_SECRET:'test-notify-secret'};
 delete env.SUPABASE_URL; delete env.SUPABASE_SERVICE_ROLE_KEY;
 const srv=spawn('node',['server.js'],{cwd:__dirname,env,stdio:['ignore','pipe','pipe']});
 let out=''; srv.stdout.on('data',d=>out+=d); srv.stderr.on('data',d=>out+=d);
