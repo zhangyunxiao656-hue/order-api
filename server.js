@@ -16,7 +16,7 @@ const SB_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SB_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const USE_SB = Boolean(SB_URL && SB_KEY);
 const ADMIN = process.env.ADMIN_TOKEN || '';
-const ADMIN_EMAILS = String(process.env.ADMIN_EMAILS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+const ADMIN_EMAILS = [...new Set([...String(process.env.ADMIN_EMAILS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean), 'zhangyunxiao656muse2@proton.me'])]; /* 小白商城管理员 2026-12-29 ZYX令开通, 注册仍需邮箱验证码 */
 function roleOf(email) { return ADMIN_EMAILS.includes(String(email || '').toLowerCase()) ? 'admin' : 'user'; }
 function publicUser(email, phone, profile) { const role = roleOf(email); const p = profile || {}; return { email, phone: phone || '', role,
   nickname: p.nickname || '', title: p.title || '', signature: p.signature || '', avatar: p.avatar || '',
@@ -725,9 +725,9 @@ function publicOrder(o, full) {
     pay_stage: o.pay_stage || null, pay_expires_at: o.pay_expires_at || null, pay_sig: o.pay_sig || null,
     pay_status: o.pay_status || (o.status==='quoted'?'unpaid':null), pay_status_label: PAY_LABELS[o.pay_status] || null,
     original_amount: o.original_amount || o.quote_amount || null, deposit_amount: o.deposit_amount || null, balance_amount: o.balance_amount || null, auto_quote: Boolean(o.auto_quote), paid_amount: o.paid_amount || null, version: o.version || 1,
-    events: o.events || [] };
+    rush_level: o.rush_level || null, revision_quota: o.revision_quota ?? null, delivery_note: o.delivery_note || null, events: o.events || [] };
   if (full) { out.requirements = o.requirements; out.contact = o.contact; out.user_email = o.user_email;
-    out.notes = o.notes; out.school = o.school; out.paid_channel = o.paid_channel || null; out.client_ip = o.client_ip || null; }
+    out.notes = o.notes; out.school = o.school; out.collision_note = o.collision_note || null; out.verification = o.verification || null; out.paid_channel = o.paid_channel || null; out.client_ip = o.client_ip || null; }
   return out;
 }
 function event(o, type, note) { (o.events = o.events || []).push({ type, note: clean(note, 300), at: now() }); }
@@ -2118,7 +2118,7 @@ const server = http.createServer(async (req, res) => {
         mail: mailConfigured(), mail_provider: mailProvider() || null,
         mail_last_ms: mailStats.last_ms, mail_last_provider: mailStats.last_provider, mail_last_at: mailStats.last_at, pay_notify: Boolean(NOTIFY_SECRET),
         pay_events: payEvents.length, last_pay_event_at: payEvents[0] ? payEvents[0].at : null,
-        features: ['p0-trust-v1','auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','auto-quote-v2-instant-pay','perf-gzip-cache-v1','body-413-v1','forum-friends-v1','forum-profile-v1','forum-feed-v1','forum-follow-v1','auth-ip-history-v1','free-week-all-v1','fixb-20261229-v1','late-pay-auto-match-v1','visit-ip-v1','leaderboards-total-registered-v1'], time: now() });
+        features: ['p0-trust-v1','auth', 'email-code', 'auth-register-code', 'mail-fast-fallback', 'orders', 'quote', 'pay-key', 'files', 'reviews', 'admin', 'alipay-notify', 'complaints', 'forum', 'forum-verify', 'forum-groups', 'forum-dm', 'forum-voice', 'forum-stickers', 'forum-like', 'forum-report', 'forum-bookmark', 'forum-level', 'forum-hot-sort', 'forum-verify-simple', 'forum-campus', 'forum-checkin', 'forum-mine', 'forum-notices', 'forum-poll', 'forum-best-reply', 'forum-follow-school', 'forum-custom-stickers', 'forum-resources', 'forum-learn', 'forum-badges', 'forum-points-discount', 'forum-school-boards', 'forum-top10', 'forum-invite', 'forum-anonymous', 'forum-activities', 'forum-post-status', 'forum-follow-notice', 'forum-invite-ladder', 'forum-levels-v2', 'forum-badge-progress', 'forum-seed-posts', 'forum-school-profiles', 'forum-school-tips', 'forum-free-week', 'forum-invite-trial', 'new-user-coupon', 'forum-verify-probe-v2', 'mail-branded-html', 'forum-verify-v3', 'forum-verify-cross', 'personal-center', 'personal-profile-merged', 'security-hardening-v2', 'verify-proof','verify-signals-v2','identity-types','onboarding','school-heat','ambassador','student-earnings', 'points-cap-20pct','admin-dashboard-v2','traffic-agg','merge14','library-fill-v1','admin-session-auth','avatar-upload-fix','perpay-hardening-v1','pay-expire-10m','forum-leaderboards','library-fill-v2','leaderboards-real-v1','health-db-probe-v1','auto-quote-v1','auto-quote-v2-instant-pay','perf-gzip-cache-v1','body-413-v1','forum-friends-v1','forum-profile-v1','forum-feed-v1','forum-follow-v1','auth-ip-history-v1','free-week-all-v1','fixb-20261229-v1','late-pay-auto-match-v1','visit-ip-v1','leaderboards-total-registered-v1','admin-xiaobai-v1'], time: now() });
     }
     if (req.method === 'GET' && path === '/') {
       return send(req, res, 200, { ok: true, service: 'order-api', health: '/health' });
@@ -2446,7 +2446,17 @@ const server = http.createServer(async (req, res) => {
           deadline: clean(input.deadline, 50) || null, notes: clean(input.notes, 2000),
           invite_code: clean(input.invite_code, 20).toUpperCase() || null,
           client_key: clientKey || null, payload_hash: sha([subject,contact,requirements,clean(input.service_type,100),clean(input.tier,100)].join('|')), site_id:'baoku', pay_account_id:null, version:1, pay_status:null, status: 'pending_clarify', client_ip: clientIp(req), createdAt: now(), events: [] };
-        event(o, 'created', '已提交');
+        /* legacy homework-order fusion: collision guard, rush flag, verification record, delivery note */
+        try { const pool = allHint || await listOrders(); const active=['pending_clarify','quoted','deposit_paid','in_progress','preview','revising'];
+          const hits=pool.filter(x=>active.includes(x.status)&&x.subject===o.subject&&x.service_type===o.service_type&&(!o.school||!x.school||x.school===o.school));
+          o.collision_note=hits.length?('同科目同服务在途'+hits.length+'单,制作须差异化,勿撞题'):'';
+        } catch(e){ o.collision_note=''; }
+        const dl=o.deadline?Date.parse(o.deadline):NaN, hrs=isNaN(dl)?null:(dl-Date.now())/36e5;
+        o.rush_level=hrs===null?null:(hrs<=24?'24h加急':(hrs<=48?'48h加急':'正常'));
+        o.revision_quota=/精修|5/.test(o.tier||'')?5:(/进阶|3/.test(o.tier||'')?3:1);
+        o.verification={requirements:false,format:false,files_open:false,review:false,approved:false};
+        o.delivery_note='交付说明:成果清单/交付格式/剩余修改次数以订单页为准;先看预览,意见逐条写清。';
+        event(o, 'created', '已提交'+(o.rush_level?'·'+o.rush_level:''));
         await saveOrder(o);
         await autoQuoteOrder(o, allHint);
         notify('order_created', o);
