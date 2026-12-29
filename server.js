@@ -761,6 +761,7 @@ function slotReserved(x,t){ if(!x.pay_amount) return false; if(x.status==='quote
 /* free-week-all-v1: ZYX 2026-12-29 商城全部免费一星期至 2027-01-05T08:32:53+08:00 */
 const FREE_WEEK_END = Date.parse(process.env.FREE_WEEK_END || '2027-01-05T08:32:53+08:00');
 function freeWeekActive() { return Date.now() < FREE_WEEK_END; }
+function isFreeOrder(o){ return Boolean(o && (o.free_week || o.pay_status==='free_week' || (Number(o.pay_amount)===0 && Number(o.quote_amount||0)===0 && Number(o.balance_amount||0)===0))); }
 /* auto-quote-20261226: 建单即按起步价x档位自动报价, 定金50%带尾数出付款单, 不等人工 */
 const SERVICE_PRICES = { '简历/求职材料':20,'简历制作':20,'翻译/英语':20,'翻译':20,
   '论文成稿修改与排版':25,'论文辅导与排版修改与排版':25,'论文成稿':25,'论文辅导与排版':25,'PPT/视频':30,'PPT制作':30,'PPT 制作':30,
@@ -4195,7 +4196,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
       const admin = isAdmin(req);
       if (!admin && !await canAccess(req, o, (req.headers['x-baoku-contact'] || url.searchParams.get('contact'))))
         return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
-      if (f.kind === 'delivery' && !admin && o.status !== 'unlocked' && o.status !== 'delivered')
+      if (f.kind === 'delivery' && !admin && !isFreeOrder(o) && o.status !== 'unlocked' && o.status !== 'delivered')
         return send(req, res, 403, { ok: false, detail: '付清尾款并用密钥解锁后才能下载交付文件' });
       return send(req, res, 200, { ok: true, name: f.name, mime: f.mime, data_base64: f.data_base64 });
     }
@@ -4384,7 +4385,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
         const admin = isAdmin(req);
         if (!admin && !await canAccess(req, o, (req.headers['x-baoku-contact'] || url.searchParams.get('contact'))))
           return send(req, res, 403, { ok: false, detail: '请登录下单账号，或填下单联系方式' });
-        if (f.kind === 'delivery' && !admin && o.status !== 'unlocked' && o.status !== 'delivered')
+        if (f.kind === 'delivery' && !admin && !isFreeOrder(o) && o.status !== 'unlocked' && o.status !== 'delivered')
           return send(req, res, 403, { ok: false, detail: '付清尾款并用密钥解锁后才能下载交付文件' });
         return send(req, res, 200, { ok: true, name: f.name, mime: f.mime, data_base64: f.data_base64 });
       }
