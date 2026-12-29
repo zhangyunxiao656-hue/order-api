@@ -41,6 +41,7 @@ const voice = 'data:audio/webm;base64,' + Buffer.from('fake-voice-bytes').toStri
     r = await call('POST', '/api/forum/verify/apply', { nickname: '小红', school: 'XX大学', card_no: '20240001' ,proof_type:'学生证',proof_image:proofImg(37)});
     ok('student card pending', r.status === 201 && r.d.status === 'pending');
     const t2 = r.d.verify_token, v2 = r.d.verify_id;
+    r = await call('POST', '/api/forum/posts', { scope: 'all', title: '待审发帖', text: '内容' }, null, tok(t2));
     ok('pending cannot post', r.status === 403 && r.d.verify_status === 'pending');
     r = await call('GET', '/api/admin/forum/verifications', null, null, { 'X-Admin-Token': 'test-admin' });
     ok('admin sees pending masked', r.d.verifications.some(v => v.verify_id === v2 && v.card_last4 === '0001' && !JSON.stringify(v).includes('20240001')));

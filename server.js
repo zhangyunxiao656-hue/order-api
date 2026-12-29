@@ -726,12 +726,15 @@ function paySig(o) {
   return crypto.createHmac('sha256', SIGN_SECRET)
     .update([o.order_id, o.pay_amount, o.tail, o.pay_expires_at].join('|')).digest('hex').slice(0, 32);
 }
-function keyCipherKey(){return crypto.createHash('sha256').update(SIGN_SECRET||ADMIN||NOTIFY_SECRET||'baoku-local').digest();}
+function keyCipherKey(){return crypto.createHash('sha256').update(SIGN_SECRET||ADMIN||NOTIFY_SECRET||SB_KEY||'baoku-local').digest();}
+function keyCipherKeyLegacy(){return crypto.createHash('sha256').update('baoku-local').digest();}
 function encryptKey(key){const iv=crypto.randomBytes(12);const c=crypto.createCipheriv('aes-256-gcm',keyCipherKey(),iv);
   const enc=Buffer.concat([c.update(key,'utf8'),c.final()]);return [iv.toString('base64'),c.getAuthTag().toString('base64'),enc.toString('base64')].join('.');}
-function decryptKey(v){try{const a=String(v||'').split('.');if(a.length!==3)return null;
-  const d=crypto.createDecipheriv('aes-256-gcm',keyCipherKey(),Buffer.from(a[0],'base64'));
-  d.setAuthTag(Buffer.from(a[1],'base64'));return Buffer.concat([d.update(Buffer.from(a[2],'base64')),d.final()]).toString('utf8');}catch(e){return null;}}
+function decryptKey(v){const a=String(v||'').split('.');if(a.length!==3)return null;
+  for(const k of [keyCipherKey(),keyCipherKeyLegacy()]){try{
+  const d=crypto.createDecipheriv('aes-256-gcm',k,Buffer.from(a[0],'base64'));
+  d.setAuthTag(Buffer.from(a[1],'base64'));return Buffer.concat([d.update(Buffer.from(a[2],'base64')),d.final()]).toString('utf8');}catch(e){}}
+  return null;}
 async function issueKey(o,amount,channel,notifyId){
   if(o.key_hash && o.key_stage===(o.pay_stage||'deposit')) return decryptKey(o.key_enc);
   const raw=crypto.randomBytes(8).toString('hex').toUpperCase();
@@ -1516,12 +1519,12 @@ async function fetchJson(url, ms) {
 }
 async function probeNetwork(req) {
   const ip = clientIp(req);
-  const test = process.env.FORUM_TEST_PROBE;
+  const test = USE_SB ? '' : process.env.FORUM_TEST_PROBE; // defense: test hooks never in prod
   if (test) { try { const j = JSON.parse(test); return Object.assign({ ip_hash: sha('ip|' + ip).slice(0, 16) }, j); } catch (e) {} }
   const hit = probeCache.get(ip);
   if (hit && Date.now() - hit.at < hit.ttl) return hit.v;
   let org = '', asn = '', city = '', region = '', country = '', ptr = '';
-  const injected = process.env.FORUM_TEST_IPINFO;
+  const injected = USE_SB ? '' : process.env.FORUM_TEST_IPINFO;
   if (injected) {
     try { const j = JSON.parse(injected); org = clean(j.org, 120); asn = clean(j.asn, 20);
       city = clean(j.city, 40); ptr = clean(j.ptr, 120); country = clean(j.country, 40); } catch (e) {}
@@ -2151,7 +2154,7 @@ const server = http.createServer(async (req, res) => {
         if (!o || !o.pay_amount) return send(req, res, 404, { ok: false, detail: '付款单不存在' });
         const amountOk = Math.abs(Number(input.amount) - o.pay_amount) < 0.001;
         const tailOk = Number(input.tail) === o.tail;
-        const sigOk = !SIGN_SECRET || safeEq(clean(input.sig, 64), o.pay_sig || '');
+        const sigOk = Boolean(SIGN_SECRET) && Boolean(o.pay_sig) && safeEq(clean(input.sig, 64), o.pay_sig); // defense: fail closed
         const fresh = !o.pay_expires_at || new Date(o.pay_expires_at).getTime() > Date.now();
         return send(req, res, 200, { ok: amountOk && tailOk && sigOk && fresh });
       });
@@ -2192,8 +2195,7 @@ const server = http.createServer(async (req, res) => {
             await new Promise(r => setTimeout(r, 700)); // 抹平真发/假发时差防枚举
             mailCodes.set(key, { hash: '', salt: '', exp: 0, attempts: 99, lastSent: Date.now(), day, count: count + 1 });
           }
-          return send(req, res, 200, { ok: true, mail_configured: true,
-            provider: sent ? sent.provider : undefined, server_ms: sent ? sent.ms : undefined,
+          return send(req, res, 200, { ok: true, mail_configured: true, // defense: no provider/ms differential (anti-enumeration)
             detail: '验证码已发送，通常1分钟内到，' + (sent ? sent.minutes : 10) + '分钟内有效；没到先看垃圾箱，30秒后可重发，旧码也能用' });
         } catch (e) { console.error('send-code', e.message);
           return send(req, res, 502, { ok: false, mail_configured: true,
@@ -2236,20 +2238,25 @@ const server = http.createServer(async (req, res) => {
           return send(req, res, 422, { ok: false, detail: '手机号格式不对' });
         try {
           if (path.endsWith('register')) {
-            if ((REQUIRE_EMAIL_CODE || mailConfigured() || input.code) && !await verifyCode(email, 'register', input.code))
+            // defense: ADMIN_EMAILS registration must prove mailbox ownership even if mail config drops,
+            // otherwise anyone could register the admin email first and inherit admin role.
+            if (roleOf(email) === 'admin' && !await verifyCode(email, 'register', input.code))
+              return send(req, res, 401, { ok: false, detail: '管理员邮箱注册必须填邮箱验证码，请先发送验证码' });
+            if ((REQUIRE_EMAIL_CODE || mailConfigured() || input.code) && roleOf(email) !== 'admin' && !await verifyCode(email, 'register', input.code))
               return send(req, res, 401, { ok: false, detail: '邮箱验证码不对或已过期，请重新发送' });
             const salt = crypto.randomBytes(16).toString('hex');
             if (!await createUser(email, salt, await hashPassAsync(pass, salt), phone, clientIp(req)))
               return send(req, res, 409, { ok: false, detail: '这个邮箱注册过啦，直接登录吧' });
           } else {
-            const lf = (loginFails.get(email) || []).filter(x => Date.now() - x < 600000);
+            const lfKey = email + '|' + clientIp(req); // defense: per email+ip, no locking out victim from other IPs
+            const lf = (loginFails.get(lfKey) || []).filter(x => Date.now() - x < 600000);
             if (lf.length >= 10) return send(req, res, 429, { ok: false, detail: '尝试太频繁，请10分钟后再试' });
             const u = await getUser(email);
             const probeHash = await hashPassAsync(pass, u ? u.salt : 'baoku-dummy-salt-0000');
             if (!u || !safeEq(probeHash, u.hash)) {
-              lf.push(Date.now()); loginFails.set(email, lf);
+              lf.push(Date.now()); loginFails.set(lfKey, lf);
               return send(req, res, 401, { ok: false, detail: '邮箱或密码不对哦' }); }
-            loginFails.delete(email);
+            loginFails.delete(lfKey);
           }
           const token = crypto.randomBytes(32).toString('hex');
           await createSession(token, email);
@@ -2368,7 +2375,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && path === '/api/admin/export.csv') {
       if (!isAdmin(req)) return denyAdmin(req, res);
       const orders = await listOrders();
-      const esc = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+      const esc = v => { let s = String(v == null ? '' : v); // defense: CSV formula injection
+        if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
       const csv = 'order_id,status,subject,service_type,contact,user_email,quote_amount,pay_amount,createdAt\n' +
         orders.map(o => [o.order_id, o.status, o.subject, o.service_type, o.contact, o.user_email,
           o.quote_amount, o.pay_amount, o.createdAt].map(esc).join(',')).join('\n');
@@ -2452,7 +2460,7 @@ const server = http.createServer(async (req, res) => {
           school: crossS.school, detail: crossS.reject });
         if (rows.some(r => r.type === 'forum_verify' && r.status === 'approved' && r.edu_hash === sha(email)))
           return send(req, res, 409, { ok: false, detail: '这个校园邮箱已经认证过了' });
-        const testCode = process.env.FORUM_TEST_CODE || '';
+        const testCode = USE_SB ? '' : (process.env.FORUM_TEST_CODE || ''); // defense: no test code in prod
         if (testCode) {
           const salt = crypto.randomBytes(8).toString('hex');
           mailCodes.set(codeKey(email, 'school'), { hash: sha(salt + ':' + testCode), salt,
@@ -3539,7 +3547,7 @@ const server = http.createServer(async (req, res) => {
         ['电路/PCB制作',80,'pcb'],['网站制作',100,'website'],['3D建模',100,'3d'],['Unity制作',120,'unity'],['UE制作',150,'ue']]
         .filter(x => !q || x[0].toLowerCase().includes(q))
         .map(x => ({ kind: 'service', title: x[0], price: x[1], url: '/service-' + x[2] }));
-      const posts = rows.filter(r => r.type === 'forum_post' && r.approved &&
+      const posts = rows.filter(r => r.type === 'forum_post' && r.approved && (!r.scope || r.scope === 'all') && // defense: no lan/school titles in public search
         (!q || (r.title + r.text).toLowerCase().includes(q))).slice(0, 20)
         .map(r => ({ kind: 'post', title: r.title, school: r.school, url: '/forum' }));
       const seed = POST_SEED.filter(x => !q || (x.title + x.text).toLowerCase().includes(q))
@@ -4023,8 +4031,19 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
     const mResAct = path.match(/^\/api\/forum\/resources\/([^/]+)\/(download|like)$/);
     if (mResAct && req.method === 'POST') {
       return readBody(req, res, 16384, async input => {
+        // free-week: download without verification/points, same as resourcePublic already exposes link
+        if (mResAct[2] === 'download' && freeWeekActive() && !(await forumIdentity(req, input || {}))) {
+          const rid0 = decodeURIComponent(mResAct[1]);
+          const seed0 = RESOURCE_SEED.find(r => r.resource_id === rid0);
+          const rows0 = seed0 ? [] : await forumAllRows();
+          const r0 = seed0 || rows0.find(x => x.type === 'forum_resource' && x.resource_id === rid0 && x.approved);
+          if (!r0) return send(req, res, 404, { ok:false, detail:'资料不存在' });
+          const link0 = String(r0.link || '').startsWith('/resources/')
+            ? 'https://baoku-order-api.eurobase.dev/api/forum/resource-file/' + String(r0.link).slice(11) : r0.link;
+          return send(req, res, 200, { ok:true, link:link0, charged:0, trial_free:true, free_week:true });
+        }
         const idn = await requireVerified(req, res, input || {}); if (!idn) return;
-        if (mResAct[2] === 'download' && !identityPerm(idn, 'resourceDownload'))
+        if (mResAct[2] === 'download' && !freeWeekActive() && !identityPerm(idn, 'resourceDownload'))
           return send(req, res, 403, { ok:false, detail: IDENTITY[identityOf(idn)].label + '不能下载资料，认证学校身份后可用' });
         const rid = decodeURIComponent(mResAct[1]);
         const seed = RESOURCE_SEED.find(r => r.resource_id === rid);
@@ -4042,7 +4061,7 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
         await ensureTrial(idn);
         idn.resource_unlocks = idn.resource_unlocks || [];
         const own = r.author_id === idn.verify_id;
-        let charged = 0; const trialFree = Boolean(r.cost && !own && trialActive(idn));
+        let charged = 0; const trialFree = Boolean(r.cost && !own && (trialActive(idn) || freeWeekActive())); // free-week: no points
         if (r.cost && !own && !idn.resource_unlocks.includes(rid)) {
           if (trialFree) { idn.resource_unlocks.push(rid); }
           else {
@@ -4316,6 +4335,8 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
         }));
       }
       if (req.method === 'POST' && action === 'files') {
+        if (rateLimited(req, 30, 'order-file-upload')) // defense: upload abuse / storage fill
+          return send(req, res, 429, { ok: false, detail: '上传太频繁，请稍后再试' });
         return readBody(req, res, MAX_FILE * 1.4 + 65536, async input => {
           if (!input || input === '__too_large__')
             return send(req, res, 413, { ok: false, detail: '文件太大，单个不超过3MB，大文件拆分或压缩' });
@@ -4327,6 +4348,8 @@ if (req.method === 'POST' && path === '/api/forum/ambassador/apply') {
             return send(req, res, 422, { ok: false, detail: '文件类型不对' });
           if (!admin && kind !== 'material')
             return send(req, res, 403, { ok: false, detail: '客户只能传资料原件' });
+          if (!admin && (await listFiles(id)).length >= 30) // defense: per-order file cap
+            return send(req, res, 422, { ok: false, detail: '这单文件已达30个上限，请压缩合并后再传或联系客服' });
           const b64 = String(input.data_base64 || '');
           if (!b64 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64))
             return send(req, res, 422, { ok: false, detail: '文件数据不对，请重新选择文件' });
