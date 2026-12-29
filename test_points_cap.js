@@ -69,7 +69,6 @@ const admin = { 'X-Admin-Token': 'test-admin' };
     r = await quote(24, b5);
     ok('24yuan order cap floor4 applied4 pay20', r.status === 200 && r.d.order.quote_amount === 20 &&
        r.d.coupon.applied_yuan === 4 && r.d.coupon.cap_yuan === 4);
-    // 小额单上限0: 拒绝且券不消耗
     const v3 = await verify('丙用户', 'c@xx.edu.cn');
     r = await call('GET', '/api/forum/wallet', null, tok(v3.d.verify_token));
     const d5 = r.d.wallet.coupons.find(c => c.yuan === 5 && !c.used).code;

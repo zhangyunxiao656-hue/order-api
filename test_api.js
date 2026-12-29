@@ -1,6 +1,5 @@
 'use strict';
 /* 端到端自测：内存模式起服务，跑 注册→下单去重→报价尾数→少一分拒发→到账发密钥→
-   传资料/交付→未解锁下载拒→密钥解锁→下载→评价→后台审核→公开评价→导出。 */
 const { spawn } = require('child_process');
 const port = 3199, base = 'http://127.0.0.1:' + port;
 const env = Object.assign({}, process.env, { PORT: String(port), ADMIN_TOKEN: 'test-admin',

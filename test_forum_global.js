@@ -51,7 +51,6 @@ async function mkUser(nick, school, email) {
     r = await call('GET', '/api/forum/posts?scope=all&q=' + encodeURIComponent('考研'));
     ok('tag search', r.d.posts.some(x=>x.post_id===pid));
     /* report: 3 distinct reporters auto-hide */
-    r = await call('POST', '/api/forum/posts', { scope: 'all', title: '违规广告帖', text: '加我' }, tok(t4));
     const bad = r.d.post.post_id;
     r = await call('POST', '/api/forum/posts/' + bad + '/report', { reason: '广告' }, tok(t1));
     ok('report 1', r.status === 201 && r.d.reports === 1 && r.d.hidden === false);
