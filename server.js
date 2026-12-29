@@ -3378,10 +3378,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && path === '/api/forum/activity') {
       const rows = await forumAllRows();
       const users = rows.filter(r => r.type === 'forum_verify' && r.status === 'approved');
-      return send(req, res, 200, { ok: true, name: '新用户免费一星期 · 邀请好友再续7天',
+      return send(req, res, 200, { ok: true, name: '商城全部免费一星期 · 不用认证不用付款',
         trial_days: TRIAL_DAYS, coupon_yuan: TRIAL_COUPON_YUAN, invite_extend_days: TRIAL_DAYS,
         trial_active_users: users.filter(u => trialActive(u)).length,
-        rule: '新用户学校认证通过自动免费7天:资料库积分资料免费解锁+5元新人券;邀请好友认证入驻,邀请人免费期+7天,双方得积分,同校更多' });
+        rule: '全部免费一星期至2027-01-05:全部服务和资料库全免费,不用认证不用付款;邀请好友双方得积分,同校更多' });
     }
     if (req.method === 'GET' && path === '/api/forum/trial') {
       const idn = await requireVerified(req, res, {}); if (!idn) return;
