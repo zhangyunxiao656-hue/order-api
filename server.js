@@ -3380,8 +3380,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && path === '/api/forum/leaderboards') {
       const rows = await forumAllRows();
       const me = await forumIdentity(req, {});
-      return send(req, res, 200, Object.assign({ ok: true },
-        leaderboardData(rows, me && me.status === 'approved' ? me.verify_id : null)));
+      const lb = leaderboardData(rows, me && me.status === 'approved' ? me.verify_id : null);
+      let registered_users = null;
+      try { registered_users = (await adminUsers()).length; } catch (e) {}
+      return send(req, res, 200, Object.assign({ ok: true, registered_users,
+        ranked_users: lb.total_users }, lb));
     }
     if (req.method === 'GET' && path === '/api/forum/activity') {
       const rows = await forumAllRows();
@@ -3649,6 +3652,10 @@ const server = http.createServer(async (req, res) => {
       let regUsers = null, regTrend = null;
       if (USE_SB) {
         const u = await sbSelect('shop_users', 'select=email,created_at&limit=5000').catch(() => null);
+        if (!u) { const au = await adminUsers().catch(() => null);
+          if (au) { regUsers = au.length; regTrend = {};
+            au.forEach(x => { const d = String(x.created_at || '').slice(0, 10);
+              if (d) regTrend[d] = (regTrend[d] || 0) + 1; }); } }
         if (u) { regUsers = u.length;
           regTrend = {}; u.forEach(x => { const d = String(x.created_at || '').slice(0, 10);
             if (d) regTrend[d] = (regTrend[d] || 0) + 1; }); }
