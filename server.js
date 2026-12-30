@@ -100,7 +100,7 @@ function cors(req, res) {
     res.setHeader('Access-Control-Allow-Origin', o);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Admin-Token,Authorization,X-Notify-Secret,X-Forum-Token');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Admin-Token,Authorization,X-Notify-Secret,X-Forum-Token,X-Session-Token');
     res.setHeader('Access-Control-Max-Age', '86400');
   }
 }
